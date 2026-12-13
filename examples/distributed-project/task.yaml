@@ -1,0 +1,17 @@
+id: SIM-1
+plan: SIM
+version: "1"
+kind: experiment
+plane_item: 00000000-0000-4000-8000-000000000003
+depends_on: []
+allowed_exports: [aggregate_metrics]
+objective: Sum two synthetic values and verify the result
+inputs:
+  - "Synthetic rows with amounts 2 and 3"
+method:
+  - "Create a disposable test data set using only the fixture values"
+  - "Run the project's own verification command against the isolated fixture"
+  - "Record sum, command, verified SHA and expected value"
+expected_outputs:
+  - "Sum equals 5"
+  - "Revision-bound verification report in Gitea"

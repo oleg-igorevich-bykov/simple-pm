@@ -1,0 +1,6 @@
+id: CSV
+version: "1"
+tasks: [CSV-1]
+task_digests:
+  CSV-1: 00be6484aecb02aec9e675d43442387e0d80ee5fa82efe622fbe3688c33a75a9
+criteria: [Convert a synthetic CSV file]

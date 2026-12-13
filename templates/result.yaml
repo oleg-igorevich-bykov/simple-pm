@@ -1,0 +1,6 @@
+summary: Verified a synthetic CSV fixture
+revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+verified_revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+reviewer: qa
+passed: true
+exports: []

@@ -1,0 +1,7 @@
+id: CSV
+profile: generic
+default_mode: local
+tracker: {provider: plane, project: CSV}
+repository: {provider: gitea, url: "https://git.example.invalid/demo/csv"}
+acceptance: manual_plane
+allowed_exports: []

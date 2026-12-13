@@ -1,0 +1,18 @@
+id: DEMO
+profile: "1c"
+default_mode: remote
+tracker:
+  provider: plane
+  url: https://plane.example.invalid
+  workspace: demo
+  project: "00000000-0000-4000-8000-000000000002"
+repository:
+  provider: gitea
+  url: https://git.example.invalid/demo/demo.git
+  api_url: https://git.example.invalid
+  repository: demo/demo
+  approval_ref: refs/heads/approved
+remote_self_check: true
+acceptance: manual_plane
+allowed_exports: [test_summary]
+verification_command: vrunner vanessa

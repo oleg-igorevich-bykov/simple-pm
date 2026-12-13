@@ -1,0 +1,39 @@
+{
+  "type": "object",
+  "required": [
+    "id",
+    "profile",
+    "tracker",
+    "repository"
+  ],
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "profile": {
+      "enum": [
+        "generic",
+        "1c"
+      ]
+    },
+    "default_mode": {
+      "enum": [
+        "local",
+        "distributed",
+        "remote"
+      ]
+    },
+    "tracker": {
+      "type": "object"
+    },
+    "repository": {
+      "type": "object"
+    },
+    "allowed_exports": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

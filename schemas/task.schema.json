@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "required": [
+    "id",
+    "plan",
+    "version"
+  ],
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "plan": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string"
+    },
+    "mode": {
+      "enum": [
+        "local",
+        "distributed",
+        "remote"
+      ]
+    },
+    "depends_on": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "kind": {
+      "enum": [
+        "development",
+        "experiment",
+        "documentation",
+        "screenshots"
+      ]
+    }
+  }
+}

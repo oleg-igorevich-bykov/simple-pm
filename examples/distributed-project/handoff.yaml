@@ -1,0 +1,3 @@
+summary: Fixture ready with amounts 2 and 3
+next_step: Run the project verification and compare sum with 5
+exports: [aggregate_metrics]

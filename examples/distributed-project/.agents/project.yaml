@@ -1,0 +1,16 @@
+id: SIM
+profile: generic
+default_mode: distributed
+tracker:
+  provider: plane
+  url: https://plane.example.invalid
+  workspace: demo
+  project: "00000000-0000-4000-8000-000000000001"
+repository:
+  provider: gitea
+  url: https://git.example.invalid/demo/sim.git
+  api_url: https://git.example.invalid
+  repository: demo/sim
+  approval_ref: refs/heads/approved
+acceptance: manual_plane
+allowed_exports: [aggregate_metrics]
