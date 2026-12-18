@@ -20,6 +20,8 @@ def main():
     approve.add_argument("--actor", required=True)
     approve.add_argument("--revision")
     commands.add_parser("status")
+    from .auto_accept import configure as configure_auto_accept
+    configure_auto_accept(commands.add_parser("auto-accept"))
     network = commands.add_parser("network")
     network.add_argument("action", choices=("publish", "start", "transfer", "finish", "stop", "accept", "return"))
     network.add_argument("task")
@@ -51,6 +53,10 @@ def main():
         commands.choices[name].add_argument("--confirm", required=True)
     args = parser.parse_args()
     try:
+        if args.command == "auto-accept":
+            from .auto_accept import run
+            print(json.dumps(run(args), ensure_ascii=False))
+            return
         if args.command == "network":
             from .network import run
             print(json.dumps(run(args), ensure_ascii=False))

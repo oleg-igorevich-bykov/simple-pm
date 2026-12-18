@@ -49,7 +49,7 @@ class Workflow:
             raise ValueError("Project requires id, tracker and repository")
         if self.project.get("default_mode", "local") not in {"local", "distributed", "remote"}:
             raise ValueError("Unknown execution mode")
-        if self.project.get("acceptance", "manual_plane") not in {"manual_plane", "confirmed_merge"}:
+        if self.project.get("acceptance", "manual_plane") not in {"manual_plane", "confirmed_merge", "auto"}:
             raise ValueError("Unknown acceptance mode")
         if type(self.project.get("remote_self_check", False)) is not bool:
             raise ValueError("remote_self_check must be Boolean")

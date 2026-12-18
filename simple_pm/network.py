@@ -28,6 +28,8 @@ def document(refs, revision, path):
 
 
 def execute(workflow, refs, plane, gitea, args):
+    if args.action == "accept" and workflow.project.get("acceptance") == "auto":
+        raise ValueError("Use the verified automatic acceptance route")
     branch = workflow.project["repository"]["approval_ref"]
     if not re.fullmatch(r"refs/heads/[\w./-]+", branch):
         raise ValueError("Expected an approval branch")

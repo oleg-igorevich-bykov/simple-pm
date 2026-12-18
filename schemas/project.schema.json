@@ -34,6 +34,13 @@
       "items": {
         "type": "string"
       }
+    },
+    "acceptance": {
+      "enum": [
+        "manual_plane",
+        "confirmed_merge",
+        "auto"
+      ]
     }
   }
 }

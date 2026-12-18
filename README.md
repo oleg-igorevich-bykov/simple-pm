@@ -56,3 +56,7 @@ Simple PM — набор навыков и инструментов для ве�
 ## Проверка пакета
 
 Из корня пакета выполните `python -m unittest discover -s tests -v`. Нужна возможность запускать Git и создавать временные каталоги. Для имитации двух рабочих мест используются отдельные клоны с общей историей Git и имитацией Plane. Проверка с реальным Gitea вынесена за пределы обычного прогона. Проводите её только на выделенном приватном стенде.
+
+## Standalone Plane and automatic acceptance
+
+See [Plane client and automatic acceptance](docs/plane-client.md) for the standalone MCP transport, operator credentials, publication compatibility, handoff journal and opt-in automatic acceptance.
