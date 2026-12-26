@@ -1,0 +1,187 @@
+"""Append-only task events, shared by linked worktrees and published explicitly."""
+import json
+import os
+import re
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from adapters.gitea import sha
+
+
+class JournalConflict(ValueError):
+    """Another writer changed the expected history or reused an event ID."""
+
+
+class JournalUnavailable(RuntimeError):
+    """Git could not confirm storage or publication."""
+
+
+def _git(root, *args, content=None, allowed=(0,)):
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(root), *args],
+            input=content, capture_output=True, timeout=45,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise JournalUnavailable(f"Git {args[0]} unavailable") from None
+    if result.returncode not in allowed:
+        # Git diagnostics may contain credentials from remote configuration.
+        raise JournalUnavailable(f"Git {args[0]} failed")
+    return result
+
+
+def _text(root, *args, **kwargs):
+    return _git(root, *args, **kwargs).stdout.decode("utf-8").strip()
+
+
+def _required(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Expected a nonempty string")
+    return value
+
+
+class Journal:
+    def __init__(self, root, task_id, remote=None):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", _required(task_id)):
+            raise ValueError("Invalid task ID")
+        self.root = Path(root)
+        self.task_id = task_id
+        self.ref = f"refs/simple-pm/journal/{task_id}"
+        self.remote_ref = f"refs/heads/simple-pm/journal/{task_id}"
+        self.remote = None if remote is None else _required(os.fspath(remote))
+
+    def head(self):
+        result = _git(self.root, "rev-parse", "--verify", "--quiet", self.ref, allowed=(0, 1))
+        return sha(result.stdout.decode().strip()) if result.returncode == 0 else None
+
+    def _advance(self, previous, revision):
+        try:
+            _git(self.root, "update-ref", self.ref, revision, previous or "")
+        except JournalUnavailable as error:
+            if self.head() != previous:
+                raise JournalConflict("Journal head changed") from error
+            raise
+
+    def _events(self, head):
+        if head is None:
+            return []
+        # One traversal at the pinned revision, including for long histories.
+        records = _text(self.root, "rev-list", "--reverse", "--no-commit-header",
+                        "--format=%H%x09%P%x09%B", head)
+        events = []
+        seen = set()
+        previous = ""
+        for line in records.splitlines():
+            if not line:
+                continue
+            revision, parents, message = line.split("\t", 2)
+            if parents != previous:
+                raise ValueError("Invalid journal ancestry")
+            previous = sha(revision)
+            event = json.loads(message)
+            if (not isinstance(event, dict) or event.get("task_id") != self.task_id
+                    or not isinstance(event.get("data"), dict)):
+                raise ValueError("Invalid journal event")
+            for key in ("event_id", "actor", "kind", "at"):
+                _required(event.get(key))
+            if event["event_id"] in seen:
+                raise ValueError("Duplicate journal event ID")
+            seen.add(event["event_id"])
+            events.append(event)
+        if previous != head:
+            raise ValueError("Incomplete journal")
+        return events
+
+    def events(self):
+        return self._events(self.head())
+
+    def append(self, kind, actor, data, event_id=None, expected=...):
+        return self._record(kind, actor, data, event_id, expected, publish=False)
+
+    def claim(self, kind, actor, data, event_id=None, expected=...):
+        """Acquire a shared right only if the remote accepts the exact parent."""
+        return self._record(kind, actor, data, event_id, expected, publish=bool(self.remote))
+
+    def _record(self, kind, actor, data, event_id, expected, publish):
+        if not isinstance(data, dict):
+            raise ValueError("Expected event data mapping")
+        event = dict(task_id=self.task_id, kind=_required(kind), actor=_required(actor),
+                     data=data, event_id=str(uuid4()) if event_id is None else _required(event_id))
+        previous = self.head()
+        if event_id is not None:
+            for stored in self._events(previous):
+                if stored["event_id"] == event_id:
+                    if any(stored[k] != value for k, value in event.items()):
+                        raise JournalConflict("Event ID reused with different content")
+                    if publish and not self.published():
+                        raise JournalConflict("Synchronize before retrying the claim")
+                    return stored
+        if expected is not ... and expected != previous:
+            raise JournalConflict("Journal head changed")
+        event["at"] = datetime.now(timezone.utc).isoformat()
+        message = json.dumps(event, sort_keys=True, allow_nan=False).encode()
+        tree = sha(_text(self.root, "mktree", content=b""))
+        parents = ["-p", previous] if previous else []
+        revision = _text(
+            self.root, "-c", "user.name=Simple PM", "-c", "user.email=automation@example.invalid",
+            "-c", "commit.gpgsign=false", "commit-tree", tree, *parents, content=message,
+        )
+        if publish:
+            self._push(previous, sha(revision))
+        self._advance(previous, sha(revision))
+        return event
+
+    def _remote_head(self):
+        found = _text(self.root, "ls-remote", "--refs", "--", self.remote, self.remote_ref)
+        if not found:
+            return None
+        revision, ref = found.split()
+        if ref != self.remote_ref:
+            raise ValueError("Unexpected journal ref")
+        return sha(revision)
+
+    def published(self):
+        head = self.head()
+        return bool(head and self.remote and self._remote_head() == head)
+
+    def _ancestor(self, older, newer):
+        return _git(self.root, "merge-base", "--is-ancestor", older, newer,
+                    allowed=(0, 1)).returncode == 0
+
+    def sync(self):
+        """Fast-forward one side. A divergent history requires explicit resolution."""
+        local = self.head()
+        if self.remote is None:
+            return local
+        remote = self._remote_head()
+        if remote == local:
+            return local
+        if remote:
+            _git(self.root, "fetch", "--no-tags", "--no-write-fetch-head",
+                 "--refmap=", "--", self.remote, self.remote_ref)
+            if not local or self._ancestor(local, remote):
+                self._events(remote)
+                self._advance(local, remote)
+                return remote
+            if not self._ancestor(remote, local):
+                raise JournalConflict("Local and remote journals diverged")
+        self._push(remote, local)
+        return local
+
+    def _push(self, remote, local):
+        lease = f"--force-with-lease={self.remote_ref}:{remote or ''}"
+        try:
+            _git(self.root, "push", "--no-follow-tags", lease, "--", self.remote,
+                 f"{local}:{self.remote_ref}")
+        except JournalUnavailable as error:
+            observed = self._remote_head()
+            if observed == remote:
+                raise
+            if observed != local:
+                raise JournalConflict("Remote journal changed during push") from error
+            return
+        if self._remote_head() != local:
+            raise JournalConflict("Remote journal changed after push")
