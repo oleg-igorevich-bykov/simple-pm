@@ -21,6 +21,14 @@ def digest(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
+def directory_identity(directory):
+    physical = directory.resolve(strict=True)
+    info = physical.stat()
+    if not info.st_ino:
+        raise ValueError(f"Не удалось определить идентификатор каталога: {directory}")
+    return {"path": str(physical), "device": info.st_dev, "inode": info.st_ino}
+
+
 def install(source, destination, preview):
     source_files = sorted(source.glob("*/SKILL.md"))
     if not source_files:
@@ -35,21 +43,28 @@ def install(source, destination, preview):
     if conflicts:
         raise ValueError("Уже существуют: " + ", ".join(conflicts))
     destination.mkdir(parents=True, exist_ok=True)
+    root = directory_identity(destination)
     receipt = destination.parent / f".simple-pm-install-{uuid4().hex}.json"
-    created = []
+    created = {}
     try:
         for file in source_files:
             target_dir = destination / file.parent.name
             target_dir.mkdir()
-            created.append(target_dir)
+            created[target_dir.name] = directory_identity(target_dir)
             shutil.copyfile(file, target_dir / file.name)
-        record = {"destination": str(destination), "skills": {
-            directory.name: digest(directory / "SKILL.md") for directory in created
-        }}
+        record = {
+            "destination": str(destination),
+            "root": root,
+            "directories": created,
+            "skills": {name: digest(destination / name / "SKILL.md") for name in created},
+        }
         with receipt.open("x", encoding="utf-8") as handle:
             json.dump(record, handle)
     except Exception:
-        for directory in reversed(created):
+        for name in reversed(created):
+            directory = destination / name
+            if directory_identity(destination) != root or directory_identity(directory) != created[name]:
+                continue
             (directory / "SKILL.md").unlink(missing_ok=True)
             directory.rmdir()
         raise
@@ -60,6 +75,10 @@ def rollback(receipt, destination):
     record = json.loads(receipt.read_text(encoding="utf-8"))
     if Path(record["destination"]) != destination or not record["skills"]:
         raise ValueError("Квитанция относится к другому каталогу")
+    if "root" not in record or "directories" not in record:
+        raise ValueError("Старая квитанция без идентификаторов каталогов. Требуется ручной откат.")
+    if directory_identity(destination) != record["root"]:
+        raise ValueError("Каталог установки заменён или перенаправлен")
     paths = []
     for name, expected in record["skills"].items():
         if not re.fullmatch(r"[a-z0-9-]+", name):
@@ -68,7 +87,8 @@ def rollback(receipt, destination):
         file = directory / "SKILL.md"
         if not occupied(directory):
             continue
-        if (directory.is_symlink() or file.is_symlink() or not file.is_file()
+        if (directory.is_symlink() or directory_identity(directory) != record["directories"][name]
+                or file.is_symlink() or not file.is_file()
                 or list(directory.iterdir()) != [file] or digest(file) != expected):
             raise ValueError(f"Навык изменён после установки: {name}")
         paths.append(file)
