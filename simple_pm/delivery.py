@@ -56,9 +56,10 @@ def _digest(body):
 
 
 class Delivery:
-    def __init__(self, journal, transport=None, clock=time.time, sleep=time.sleep, timeout=DEFAULT_TIMEOUT, resolver=None):
+    def __init__(self, journal, transport=None, clock=time.time, sleep=time.sleep, timeout=DEFAULT_TIMEOUT, resolver=None, stopping=None):
         self.journal = journal
         self.resolver = resolver
+        self.stopping = stopping
         self._salt = token_bytes(32)
         self._denied = {}
         self._published_head = None
@@ -311,6 +312,8 @@ class Delivery:
                 requests = self._requests()
             results = []
             for key, request in requests.items():
+                if self.stopping and self.stopping():
+                    break
                 if request["status"] == "blocked" and self._access_restored(request):
                     request = requests[key] = self.resume(key)
                 if request["status"] in {"blocked", "confirmed"} or request["next_at"] > self.clock():
