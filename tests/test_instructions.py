@@ -25,7 +25,7 @@ class InstructionsTest(unittest.TestCase):
         self.flow.apply("propose", "planner", version="1", instruction_required=True,
                         criteria={"C": {"check": "Open the page", "expected": "Visible", "evidence": "report"}},
                         points={"P": {"code": False, "criteria": ["C"], "title": "Document", "depends_on": []}})
-        self.flow.apply("review", "peer", decision="approved", reason="covered")
+        self.flow.apply("review", "peer", version="1", decision="approved", reason="covered")
         result = self.flow.apply("complete", "dev", point="P", result="ready",
                                  next_step="QA", evidence="report")
         self.revision = result["data"]["revision"]
@@ -66,9 +66,10 @@ class InstructionsTest(unittest.TestCase):
                       {"criterion": "missing"}, {"report_id": "stale"}, {"text": "unverified"}):
             with self.subTest(extra=extra), self.assertRaises((ValueError, OSError)):
                 self.service.prepare("dev", "v1", [{**self.steps[0], **extra}])
-        self.report("token=private")
+        before = self.flow.journal.head()
         with self.assertRaisesRegex(ValueError, "secret"):
-            self.service.prepare("dev", "v1", self.steps)
+            self.report("token=private")
+        self.assertEqual(self.flow.journal.head(), before)
 
     def test_image_requires_permission_review_and_unchanged_content(self):
         shot = self.root / "shot.png"

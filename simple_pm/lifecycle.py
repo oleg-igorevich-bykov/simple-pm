@@ -11,7 +11,28 @@ from .core import fingerprint
 from .delivery import Delivery
 from .journal import Journal, JournalUnavailable, _git, _required, _text
 from .materials import Materials
+from .transports import validate
 from .worktrees import check_run
+
+
+_SECRET = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+\S+|(?:token|secret|password|api[_-]?key|authorization|парол\w*|"
+    r"токен)\s*[\"']?\s*[:=]\s*\S+|-----BEGIN .*PRIVATE KEY|://[^/\s]+@|"
+    r"\b(?:gh[pousr]_|sk-|AKIA)[\w-]{12,}"
+)
+
+
+def safe_text(value):
+    if _SECRET.search(_required(value)):
+        raise ValueError("Potential secret in publication")
+    return value
+
+
+def trusted_repositories():
+    name = os.environ.get("SIMPLE_PM_GITEA_REPOSITORY")
+    if not name:
+        return {}
+    return {name: Gitea(os.environ["SIMPLE_PM_GITEA_URL"], name, os.environ["SIMPLE_PM_GITEA_TOKEN"])}
 
 
 def _id(value):
@@ -127,13 +148,17 @@ class Lifecycle:
         if not role or not isinstance(granted, (list, tuple, set)) or not granted or (
                 action != "status" and role not in granted):
             raise ValueError("Unauthorized lifecycle action")
-        if self.journal.remote and action != "status":
+        if self.journal.remote:
             try:
-                self.journal.sync()
+                self.journal.sync(publish=action != "status")
             except JournalUnavailable:
                 if action in ("review", "accept", "manual", "close"):
                     raise
         self._snapshot()
+        if self._restore_deliveries():
+            if self.journal.remote and action in ("review", "accept", "manual", "close"):
+                self.journal.sync()
+            self._snapshot()
         if action == "status":
             return self._status()
         if self._last("task.completed"):
@@ -163,35 +188,81 @@ class Lifecycle:
                     decision=self._last("acceptance.decided", version=self.active),
                     closed=bool(self._last("task.completed")), pending=Delivery(self.journal).pending())
 
+    def _restore_deliveries(self):
+        """Finish interrupted enqueue operations from the original, immutable intent."""
+        requested = {e["data"]["request_id"] for e in self.events if e["kind"] == "delivery.requested"}
+        missing = [(i, event, intent) for i, event in enumerate(self.events)
+                   if "materials_sha" in event["data"]
+                   for intent in event["data"].get("delivery_intents", [])
+                   if intent["request_id"] not in requested]
+        if not missing:
+            return False
+        revisions = _text(self.journal.root, "rev-list", "--reverse", self.head).splitlines()
+        for index, event, intent in missing:
+            self._enqueue(event, intent, revisions[index])
+        return True
+
+    def _enqueue(self, event, intent, event_sha):
+        payload = dict(intent["payload"])
+        if event["kind"] == "acceptance.decided" and intent["operation"] == "plane.sync":
+            payload["journal_revision"] = event_sha
+        if intent["operation"] == "git.push" and self.journal.remote:
+            exists = _git(self.journal.root, "cat-file", "-e", f"{sha(payload['revision'])}^{{commit}}",
+                          allowed=(0, 1, 128))
+            if exists.returncode:
+                _git(self.journal.root, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
+                     self.journal.remote, payload["ref"])
+        Delivery(self.journal).enqueue(intent["operation"], payload, intent["request_id"],
+                                       intent["depends_on"], event["actor"])
+
     def _save(self, kind, data, *, shared=False):
         body = dict(data, version=self.version, criteria_digest=self.digest)
+        safe_text(json.dumps(body, ensure_ascii=False, allow_nan=False))
+        safe_text(self.actor)
         path = f"{self.version}/{kind}/{self.event_id}.json"
         revision = self.materials.write(path, dict(kind=kind, actor=self.actor, data=body),
                                         f"{self.journal.task_id} {kind}")
         body.update(materials_sha=revision, materials_path=self.materials.path(path))
         if kind == "point.completed" and not body["code"]:
             body.update(revision=revision, branch="task")
-        if kind == "plan.proposed" and self.plane_item:
-            body["plane_request"] = "plane-" + self.event_id
+        intents = []
+        if self.journal.remote:
+            intents.append(dict(operation="git.push", payload=dict(ref=self.materials.ref, revision=revision),
+                                request_id="task-" + self.event_id, depends_on=[]))
+            if kind == "point.completed" and body["code"]:
+                intents.append(dict(operation="git.push", payload=dict(ref="refs/heads/" + body["branch"],
+                                                                      revision=body["revision"]),
+                                    request_id="code-" + self.event_id, depends_on=[]))
+        if self.plane_item and kind in ("plan.proposed", "plan.reviewed", "point.completed", "pull.linked",
+                                       "qa.reported", "acceptance.decided"):
+            body.update(plane_request="plane-" + self.event_id, plane_item=self.plane_item)
+            intents.append(self._notification(kind, body))
+        body["delivery_intents"] = intents
+        for intent in intents:
+            # The immutable decision's object ID only exists after the claim.
+            payload = intent["payload"]
+            if kind == "acceptance.decided" and intent["operation"] == "plane.sync":
+                payload = {**payload, "journal_revision": self.head}
+            validate(intent["operation"], payload)
         writer = self.journal.claim if shared else self.journal.append
         event = writer(kind, self.actor, body, event_id=self.event_id, expected=self.head)
-        if self.journal.remote:
-            delivery = Delivery(self.journal)
-            delivery.enqueue("git.push", {"ref": self.materials.ref, "revision": revision},
-                             "task-" + self.event_id, actor=self.actor)
-            if kind == "point.completed" and body["code"]:
-                delivery.enqueue("git.push", {"ref": "refs/heads/" + body["branch"], "revision": body["revision"]},
-                                 "code-" + self.event_id, actor=self.actor)
-        if self.plane_item and kind in ("plan.proposed", "point.completed", "pull.linked"):
-            self._notify(event)
+        event_sha = self.journal.head()
+        if intents and kind == "acceptance.decided" and self.plane_item:
+            # A concurrent writer may have appended another event since the claim.
+            revisions = _text(self.journal.root, "rev-list", "--reverse", event_sha).splitlines()
+            event_sha = revisions[len(self.events)]
+        for intent in intents:
+            self._enqueue(event, intent, event_sha)
         return event
 
-    def _notify(self, event):
-        body = event["data"]
+    def _notification(self, kind, body):
         previous = self._last("delivery.requested", operation="plane.sync")
         expected = previous["data"]["payload"]["state"] if previous else "Draft / Planning"
         state = {"plan.proposed": "Draft / Planning", "point.completed": "In Progress",
-                 "pull.linked": "Acceptance Review"}[event["kind"]]
+                 "plan.reviewed": "Approved / Ready" if body.get("decision") == "approved" else "Needs Clarification",
+                 "pull.linked": "Acceptance Review", "acceptance.decided": "Done",
+                 "qa.reported": {"passed": "Acceptance Review", "qualified": "Acceptance Review",
+                                 "failed": "In Progress", "blocked": "Needs Clarification"}.get(body.get("outcome"))}[kind]
         payload = dict(item=self.plane_item, expected_state=expected, state=state,
                        revision=body["materials_sha"], materials_path=body["materials_path"])
         after = ["task-" + self.event_id] if self.journal.remote else []
@@ -199,7 +270,7 @@ class Lifecycle:
             after.append("code-" + self.event_id)
         if previous:
             after.append(previous["data"]["request_id"])
-        Delivery(self.journal).enqueue("plane.sync", payload, "plane-" + self.event_id, after, self.actor)
+        return dict(operation="plane.sync", payload=payload, request_id=body["plane_request"], depends_on=after)
 
     def _propose(self, criteria, points, pulls=None, plane_request=None, requirements=None,
                  instruction_required=False):
@@ -396,7 +467,8 @@ class Lifecycle:
         evidence = self._evidence()
         if evidence["exceptions"] or self.policy == "manual_plane":
             raise ValueError("Escalation required for qualified or manual acceptance")
-        return self._save("acceptance.decided", dict(**evidence, decision="accepted", automatic=True), shared=True)
+        return self._save("acceptance.decided", dict(**evidence, decision="accepted", automatic=True,
+                                                      role="automation"), shared=True)
 
     def _escalate(self, attempts, reason, question):
         evidence = self._evidence()
@@ -417,7 +489,8 @@ class Lifecycle:
                 pending["data"][field] != value for field, value in evidence.items()):
             raise ValueError("Expected a current escalation with identical evidence")
         return self._save("acceptance.decided", dict(**evidence, decision="accepted", automatic=False,
-                                                     escalation_id=escalation_id, reason=_required(reason)), shared=True)
+                                                     role="owner", escalation_id=escalation_id,
+                                                     reason=_required(reason)), shared=True)
 
     def _close(self):
         accepted = self._last("acceptance.decided", version=self.version, decision="accepted")
@@ -449,10 +522,7 @@ def main():
         roles = json.loads(os.environ["SIMPLE_PM_ROLES_JSON"])
         actor = os.environ["SIMPLE_PM_ACTOR"]
         journal = Journal(args.root, args.task, args.remote)
-        repositories = {}
-        if "SIMPLE_PM_GITEA_REPOSITORY" in os.environ:
-            name = os.environ["SIMPLE_PM_GITEA_REPOSITORY"]
-            repositories[name] = Gitea(os.environ["SIMPLE_PM_GITEA_URL"], name, os.environ["SIMPLE_PM_GITEA_TOKEN"])
+        repositories = trusted_repositories()
         policy = os.environ.get("SIMPLE_PM_ACCEPTANCE", "automatic")
         owners = json.loads(os.environ.get("SIMPLE_PM_ALLOWED_MERGER_IDS", "[]"))
         flow = Lifecycle(journal, roles, policy, repositories, owners, os.environ.get("SIMPLE_PM_PLANE_ITEM"))

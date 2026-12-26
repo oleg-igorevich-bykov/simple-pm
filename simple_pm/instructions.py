@@ -13,21 +13,8 @@ from pathlib import Path
 import re
 
 from .journal import Journal, _required
-from .lifecycle import Lifecycle
+from .lifecycle import Lifecycle, safe_text as _safe, trusted_repositories
 from .materials import Materials
-
-
-_SECRET = re.compile(
-    r"(?i)\b(?:bearer|basic)\s+\S+|(?:token|secret|password|api[_-]?key|authorization|парол\w*|"
-    r"токен)\s*[\"']?\s*[:=]\s*\S+|-----BEGIN .*PRIVATE KEY|://[^/\s]+@|"
-    r"\b(?:gh[pousr]_|sk-|AKIA)[\w-]{12,}"
-)
-
-
-def _safe(value):
-    if _SECRET.search(_required(value)):
-        raise ValueError("Potential secret in publication")
-    return value
 
 
 def _image(root, name):
@@ -45,9 +32,9 @@ def _image(root, name):
 
 
 class Instructions:
-    def __init__(self, journal, roles):
+    def __init__(self, journal, roles, repositories=None):
         self.journal = journal
-        self.lifecycle = Lifecycle(journal, roles)
+        self.lifecycle = Lifecycle(journal, roles, repositories=repositories)
         self.roles = roles
         self.root = journal.root.resolve()
         self.materials = Materials(self.root, journal.task_id, journal.remote)
@@ -173,7 +160,8 @@ def main():
     parser.add_argument("document", type=Path, help="JSON command arguments")
     args = parser.parse_args()
     try:
-        service = Instructions(Journal(args.root, args.task, args.remote), json.loads(os.environ["SIMPLE_PM_ROLES_JSON"]))
+        service = Instructions(Journal(args.root, args.task, args.remote),
+                               json.loads(os.environ["SIMPLE_PM_ROLES_JSON"]), trusted_repositories())
         payload = json.loads(args.document.read_text(encoding="utf-8"))
         event = getattr(service, args.command)(os.environ["SIMPLE_PM_ACTOR"], **payload)
         print(json.dumps(event, ensure_ascii=True))
