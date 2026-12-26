@@ -72,11 +72,20 @@ def _runs(events):
                                  "worktree.finished")}
 
 
-def check_run(events, point, actor, run_id):
+def _registered(events, run):
+    return next((event["data"] for event in reversed(events)
+                 if event["kind"] == "point.completed" and event["actor"] == run["actor"]
+                 and event["data"]["point"] == run["point"]
+                 and event["data"].get("run_id") == run["run_id"]), None)
+
+
+def check_run(events, point, actor, run_id, *, recover_finished=False):
     """Validate against the same journal snapshot used for a conditional append."""
     run = _runs(events).get(point)
     if not run or run["actor"] != actor or run["run_id"] != run_id:
         raise ValueError("Stale run or wrong owner")
+    if recover_finished and "sha" in run and "start_sha" not in run:
+        return run
     if "sha" in run or run["expires"] <= time.time():
         raise ValueError("Run finished or expired")
     return run
@@ -144,7 +153,8 @@ class Worktrees:
                 raise ValueError("Unfinished Git operation in main checkout")
         if _git(self.root, "ls-files", "-u") or _git(self.root, "ls-files", "--", ".worktree"):
             raise ValueError("Conflicting index or tracked .worktree")
-        changes = _git(self.root, "diff", "--name-only", "--no-renames", "-z", "HEAD").split("\0")
+        changes = set(_git(self.root, "diff", "--name-only", "--no-renames", "-z").split("\0"))
+        changes.update(_git(self.root, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD").split("\0"))
         others = set(_git(self.root, "ls-files", "--others", "-z").split("\0"))
         for name in filter(None, changes):
             path = self.root / name
@@ -161,8 +171,10 @@ class Worktrees:
 
     def _prepare(self, target):
         # Unstage additions first so new files survive the tracked-file restore.
-        _git(self.root, "restore", "--source=HEAD", "--staged", "--", ".")
-        _git(self.root, "restore", "--worktree", "--", ".")
+        if _git(self.root, "ls-files", "-z") or _git(self.root, "ls-tree", "--name-only", "HEAD"):
+            _git(self.root, "restore", "--source=HEAD", "--staged", "--", ".")
+            if _git(self.root, "ls-files", "-z"):
+                _git(self.root, "restore", "--worktree", "--", ".")
         _git(self.root, "switch", "--no-overwrite-ignore", "main")
         _git(self.root, "merge", "--no-overwrite-ignore", "--ff-only", target)
         exclude = self.common / "info" / "exclude"
@@ -192,7 +204,8 @@ class Worktrees:
                 previous = runs.get(point)
                 create = not previous
                 if previous:
-                    if "sha" in previous or previous["host"] != socket.gethostname():
+                    if ("sha" in previous or previous["host"] != socket.gethostname()
+                            or _registered(events, previous)):
                         continue
                     try:
                         if _alive(previous["pid"]):
@@ -217,10 +230,13 @@ class Worktrees:
             }
             if create:
                 target = self._preflight()
+                run["start_sha"] = target
+            elif previous.get("start_sha"):
+                run["start_sha"] = previous["start_sha"]
             self.journal.claim("worktree.claimed", actor, run, expected=head)
             if create:
                 self._prepare(target)
-                _git(self.root, "worktree", "add", "-b", branch, str(path), "main")
+                _git(self.root, "worktree", "add", "-b", branch, str(path), target)
                 marker = Path(_git(path, "rev-parse", "--absolute-git-dir")) / "simple-pm-owner"
                 marker.write_text(run["tree_id"], encoding="ascii")
                 run = {**run, "preparing": False}
@@ -243,12 +259,26 @@ class Worktrees:
         with _exclusive(self.common):
             head = self.journal.head()
             events = self.journal.events()
-            run = check_run(events, point, actor, run_id)
+            run = _runs(events).get(point)
+            if not run or run["actor"] != actor or run["run_id"] != run_id or "sha" in run:
+                raise ValueError("Stale run or wrong owner")
+            registered = _registered(events, run)
+            recovering = bool(registered and run["host"] == socket.gethostname() and not _alive(run["pid"]))
+            if not recovering:
+                check_run(events, point, actor, run_id)
             path = self._owned(run, self._inventory())
+            result_sha = _git(path, "rev-parse", "HEAD")
+            if any(event["kind"] == "plan.proposed" for event in events):
+                if not registered:
+                    raise ValueError("Register the point result for this run before finishing")
+                expected = registered["revision"] if registered["code"] else run.get("start_sha")
+                if expected and expected != result_sha:
+                    raise ValueError("Run head differs from the registered result")
             if _git(path, "status", "--porcelain", "--untracked-files=all"):
                 raise ValueError("Commit pending changes before finishing")
-            result = {**run, "sha": _git(path, "rev-parse", "HEAD")}
-            check_run(events, point, actor, run_id)
+            result = {**run, "sha": result_sha}
+            if not recovering:
+                check_run(events, point, actor, run_id)
             self.journal.append("worktree.finished", actor, result, expected=head)
             return result
 

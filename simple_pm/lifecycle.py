@@ -319,14 +319,25 @@ class Lifecycle:
             code = spec["code"]
         run = self._last("worktree.claimed", point=point)
         if run or run_id:
-            claim = check_run(self.events, point, self.actor, run_id)
+            claim = check_run(self.events, point, self.actor, run_id, recover_finished=True)
+            if not run or run["data"]["run_id"] != run_id or run["actor"] != self.actor or claim.get("preparing"):
+                raise ValueError("Expected an active claim for this executor")
             if code and branch != claim["branch"]:
                 raise ValueError("Point branch differs from the active run")
+            if code and "sha" in claim and revision != claim["sha"]:
+                raise ValueError("Recovery requires the finished run revision")
         if code:
             _git(self.journal.root, "check-ref-format", f"refs/heads/{_required(branch)}")
             head = _text(self.journal.root, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}")
             if sha(revision) != head or any(item["revision"] == head for item in self.completed.values()):
                 raise ValueError("Expected a distinct point commit at branch head")
+            if run:
+                start = claim.get("start_sha") or run["data"].get("start_sha")
+                if not start:
+                    raise ValueError("Missing original run revision: manual reconciliation required")
+                if head == sha(start) or _git(self.journal.root, "merge-base", "--is-ancestor",
+                                               start, head, allowed=(0, 1)).returncode:
+                    raise ValueError("Expected a new commit descended from the run start")
         else:
             _required(evidence)
         return self._save("point.completed", dict(point=point, result=_required(result), next_step=_required(next_step),
