@@ -1,6 +1,7 @@
 """Reviewed changes of plan and supplier contracts stored in the originating project."""
 
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -128,7 +129,7 @@ def _validate(events, old_version, new_version, mapping):
             raise ValueError("Expected one destination")
         if action in {"cancel", "revise", "replace", "block"}:
             _required(row.get("reason"))
-        if action == "defer":
+        if action in {"defer", "block"}:
             _required(row.get("owner"))
             _required(row.get("return_when"))
         if action == "historical" and point not in completed:
@@ -152,7 +153,8 @@ def _validate(events, old_version, new_version, mapping):
                        for e in events):
                 blocked[targets[0]] = f"contract:{contract}"
         if action == "block":
-            blocked[targets[0]] = row["reason"]
+            _required(row.get("impact"))
+            blocked[targets[0]] = f"Blocked: {row['reason']}. {row['impact']}. {row['owner']}: {row['return_when']}"
     for point in reused:
         if not set(new["points"][point]["depends_on"]) <= reused.keys():
             raise ValueError("A dependency of a reused result changed")
@@ -236,6 +238,120 @@ class Replanning:
             "point": point, "reason": _required(reason),
         }, expected=head)
 
+    def extract(self, actor, version, point, proposal):
+        """Describe a potential supplier. All artifacts remain in the requesting repository."""
+        head, events = self._snapshot(actor, "planner")
+        active = _current(events)
+        points = _plan(events, active)["data"]["points"]
+        if version != active or point not in points:
+            raise ValueError("Expected a current source point")
+        fields = {"name": "Новый проект", "reason": "Обоснование выделения", "scope": "Ответственность",
+                  "excluded": "Вне границ", "owner": "Владелец", "resources": "Ресурсы",
+                  "links": "Связи с исходным заданием", "supplier": "Контракт поставщика",
+                  "consumer": "Контракт потребителя", "impact": "Влияние", "catalog": "Источник проверки проектов"}
+        details = {key: _required(proposal.get(key)).strip() for key in fields}
+        catalog = proposal.get("existing")
+        if not isinstance(catalog, list):
+            raise ValueError("Provide the checked project inventory")
+        known = set()
+        for row in catalog:
+            key = _required(row.get("id")).strip().casefold()
+            if key in known or key == details["name"].casefold() or (
+                    _required(row.get("name")).strip().casefold() == details["name"].casefold()):
+                raise ValueError("Existing project or duplicate catalog entry")
+            known.add(key)
+            _required(row.get("why_unsuitable"))
+        affected = {point}
+        while True:
+            dependents = {p for p, spec in points.items() if affected.intersection(spec["depends_on"])}
+            if dependents <= affected:
+                break
+            affected.update(dependents)
+        independent = sorted(points.keys() - affected - _results(events, version).keys())
+        identity = [self.journal.task_id, version, point]
+        key = sha256(json.dumps(identity).encode()).hexdigest()
+        data = dict(request_id=key, version=version, point=point, details=details, existing=catalog,
+                    independent=independent, affected=sorted(affected))
+        for prior in events:
+            if prior["kind"] != "project.proposed":
+                continue
+            original = prior["data"]
+            if original["request_id"] == key:
+                if prior["actor"] == actor and all(original[k] == data[k] for k in ("details", "existing")):
+                    return prior
+                raise ValueError("Request already exists with different terms")
+            if original["details"]["name"].casefold() == details["name"].casefold():
+                raise ValueError("Project name already proposed")
+        lines = [f"# Предложение о выделении проекта {details['name']}",
+                 f"Задание {self.journal.task_id}, версия {version}, пункт {point}.",
+                 f"Постановщик и источник ответов — {actor}. Идентификатор запроса {key}."]
+        lines.extend(f"## {label}\n\n{details[field]}" for field, label in fields.items())
+        lines.append("## Проверенные проекты")
+        lines.extend(f"- {row['id']} ({row['name']}) — {row['why_unsuitable']}" for row in catalog)
+        if not catalog:
+            lines.append("Каталог пуст.")
+        lines.append("Зависимые пункты — " + ", ".join(sorted(affected)))
+        lines.append("Продолжаются независимо — " + (", ".join(independent) or "нет"))
+        path = f"projects/{key}.md"
+        revision = self.materials.write(path, "\n\n".join(lines) + "\n", "Project extraction proposal")
+        return self.journal.claim("project.proposed", actor, {**data, "materials_sha": revision, "path": path},
+                                  expected=head)
+
+    def _request(self, events, request_id):
+        request = next((e for e in events if e["kind"] == "project.proposed"
+                        and e["data"]["request_id"] == request_id), None)
+        if not request or request["data"]["version"] != _current(events):
+            raise ValueError("Missing or stale extraction proposal")
+        return request
+
+    def decide(self, actor, request_id, decision, reason):
+        head, events = self._snapshot(actor, "reviewer")
+        request = self._request(events, request_id)
+        if (actor == request["actor"] or decision not in ("approved", "returned")
+                or any(e["kind"] == "project.reviewed" and e["data"]["request_id"] == request_id for e in events)):
+            raise ValueError("Expected a single independent decision")
+        return self.journal.claim("project.reviewed", actor, dict(
+            request_id=request_id, decision=decision, reason=_required(reason)), expected=head)
+
+    def authorize(self, actor, request_id, reason):
+        head, events = self._snapshot(actor, "owner")
+        request = self._request(events, request_id)
+        review = next((e for e in events if e["kind"] == "project.reviewed"
+                       and e["data"]["request_id"] == request_id), None)
+        if (actor != request["data"]["details"]["owner"] or not review or review["actor"] == actor
+                or review["data"]["decision"] != "approved" or any(e["kind"] == "project.authorized"
+                    and e["data"]["request_id"] == request_id for e in events)):
+            raise ValueError("Expected named owner authorization after independent approval")
+        return self.journal.claim("project.authorized", actor, dict(
+            request_id=request_id, review_id=review["event_id"], reason=_required(reason)), expected=head)
+
+    def reconcile(self, actor, request_id, confirmation):
+        """Match an externally provided receipt, including after a lost response. Never create a project."""
+        head, events = self._snapshot(actor, "reviewer", "owner")
+        request = self._request(events, request_id)
+        data = request["data"]
+        permission = next((e for e in events if e["kind"] == "project.authorized"
+                           and e["data"]["request_id"] == request_id), None)
+        if (not permission or confirmation.get("request_id") != request_id
+                or confirmation.get("name") != data["details"]["name"]
+                or confirmation.get("owner") != permission["actor"]
+                or confirmation.get("status") != "confirmed"):
+            raise ValueError("Unconfirmed project or mismatched receipt")
+        external = _required(confirmation.get("external_id")).strip()
+        evidence = _required(confirmation.get("evidence"))
+        if any(row["id"].strip().casefold() == external.casefold() for row in data["existing"]):
+            raise ValueError("Existing project ID")
+        for event in events:
+            if event["kind"] == "project.confirmed":
+                saved = event["data"]
+                if saved["request_id"] == request_id and saved["external_id"] == external:
+                    return event
+                if saved["request_id"] == request_id or saved["external_id"].casefold() == external.casefold():
+                    raise ValueError("Conflicting project ID")
+        return self.journal.claim("project.confirmed", actor, dict(
+            request_id=request_id, external_id=external, evidence=evidence, authorization=permission["event_id"],
+            version=data["version"], point=data["point"], name=data["details"]["name"]), expected=head)
+
     def handoff(self, actor, version, point, contract):
         head, events = self._snapshot(actor, "planner", "developer")
         if version != _current(events) or point not in _plan(events, version)["data"]["points"]:
@@ -285,7 +401,8 @@ def main():
     parser.add_argument("--root", default=".")
     parser.add_argument("--task", required=True)
     parser.add_argument("--remote")
-    parser.add_argument("command", choices=("propose", "review", "activate", "reopen", "handoff", "delivered"))
+    parser.add_argument("command", choices=("propose", "review", "activate", "reopen", "handoff", "delivered",
+                                            "extract", "decide", "authorize", "reconcile"))
     parser.add_argument("document", type=Path, help="JSON command arguments")
     args = parser.parse_args()
     try:

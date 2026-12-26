@@ -85,4 +85,13 @@
 
 ## Когда нужно обратиться к соседнему проекту
 
+Если для результата нужен новый отдельный проект, сначала подготовьте предложение о выделении. Все четыре действия вызываются через `python -m simple_pm.replanning --root ROOT --task APP-123 --remote origin ACTION INPUT.json`.
+
+1. **extract** получает version, point и proposal с полями name, reason, scope, excluded, owner, resources, links, supplier, consumer, impact, catalog и existing. В existing перечислите рассмотренные проекты с id, name и why_unsuitable. Сохраните request_id и подготовленное Markdown-задание.
+2. **decide** фиксирует независимую оценку. Передайте request_id, decision (approved или returned) и reason.
+3. **authorize** фиксирует разрешение владельца с request_id и reason. Создание проекта в другой системе выполняет только её уполномоченный исполнитель по заданию.
+4. **reconcile** принимает request_id и confirmation с тем же request_id, name, owner, status со значением confirmed, external_id и evidence. При потере ответа запросите подтверждение существующего проекта по неизменному ID. Не создавайте проект повторно. Сверка работает по предоставленной квитанции. Достоверность квитанции подтверждает постановщик.
+
+Для блокировки пункта в карте перехода укажите reason, impact, owner и return_when. Ожидание результата не останавливает независимые шаги.
+
 Вызвать `python -m simple_pm.replanning --root ROOT --task APP-123 --remote origin handoff INPUT.json`. Поля version и point определяют исходное обязательство. В contract включить contract_id, source, supplier, recipient, goal, inputs, outputs, criteria, check, impact, reply_to. Постановщик записывает все сведения для самостоятельного выполнения и отвечает за уточнения. Файл handoffs в материалах задания остаётся внутри текущего проекта. Доставка задания во внешний проект требует соответствующих полномочий.

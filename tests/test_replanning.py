@@ -75,7 +75,8 @@ class ReplanningTest(unittest.TestCase):
                     dict(action="replace", targets=["R"], reason="replacement"),
                     dict(action="historical"), dict(action="cancel", reason="obsolete"),
                     dict(action="defer", owner="team", return_when="supplier ready"),
-                    dict(action="block", targets=["P"], reason="pending")):
+                    dict(action="block", targets=["P"], reason="Missing supplier response",
+                         owner="team", return_when="confirmation received", impact="No input for P")):
             mapping = {"P": row, "Q": {"action": "carry", "targets": ["Q"]}}
             with self.subTest(row=row):
                 _validate(self.journal.events(), "1", "2", mapping)
