@@ -74,10 +74,10 @@ class MessageContextTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.registry.authenticate("wrong", "op", "T1")
 
-    @patch("simple_pm.service.Lifecycle")
+    @patch("simple_pm.service._LocalStatus")
     def test_each_line_selects_its_own_context(self, flow):
         service = Service(Path.cwd(), self.registry)
-        flow.return_value.apply.side_effect = lambda action, actor: {"agent": actor}
+        flow.return_value.read.side_effect = lambda context: {"agent": context.actor}
         message = dict(action="status", task="T1", token="request-alice", data={}, operation_id="A")
         inputs = [message, dict(message, token="bad-secret"),
                   dict(message, data={"actor": "agent-bob"}),
@@ -90,4 +90,5 @@ class MessageContextTests(unittest.TestCase):
         self.assertEqual("agent-alice", responses[0]["result"]["agent"])
         self.assertEqual("agent-bob", responses[-1]["result"]["agent"])
         self.assertNotIn("bad-secret", sink.getvalue())
-        self.assertEqual(2, flow.call_count)
+        self.assertEqual(1, flow.call_count)
+        self.assertEqual(2, flow.return_value.read.call_count)

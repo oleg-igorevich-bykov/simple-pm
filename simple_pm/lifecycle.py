@@ -203,6 +203,10 @@ class Lifecycle:
         return getattr(self, "_" + action)(**data)
 
     def _status(self):
+        return dict(**self._status_fields(), pending=Delivery(self.journal).pending(events=self.events))
+
+    def _status_fields(self):
+        """Build the immutable part of a status at the pinned journal head."""
         plan = self.plans[self.active]["data"] if self.active else {}
         remaining = [key for key in plan.get("points", {}) if key not in self.completed]
         available = [key for key in remaining if key not in self.blocked
@@ -210,7 +214,7 @@ class Lifecycle:
         return dict(task_id=self.journal.task_id, version=self.active, completed=self.completed,
                     remaining=remaining, blocked=self.blocked, next_point=next(iter(available), None),
                     decision=self._last("acceptance.decided", version=self.active),
-                    closed=bool(self._last("task.completed")), pending=Delivery(self.journal).pending(events=self.events))
+                    closed=bool(self._last("task.completed")))
 
     def _restore_deliveries(self):
         """Finish interrupted enqueue operations from the original, immutable intent."""

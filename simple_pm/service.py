@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
+from copy import deepcopy
 import io
 import json
 import math
@@ -10,13 +11,42 @@ import os
 from pathlib import Path
 import sys
 from queue import Empty, Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 from .context import ContextRegistry
 from .delivery import Delivery
 from .journal import Journal
 from .lifecycle import Lifecycle, trusted_repositories
 from .transports import git_session
+
+
+class _LocalStatus:
+    """One immutable projection per task. Only local writers and the worker refresh it."""
+
+    def __init__(self, journal):
+        self.journal = journal
+        self.delivery = Delivery(journal)
+        self.writer = Lock()
+        self.current = None
+        self.refresh()
+
+    def refresh(self):
+        # Serialize refreshes, not reads. Pin under the same lock so that a
+        # slower worker cannot replace a more recent command result.
+        with self.writer:
+            if self.current and self.current[0] == self.journal.head():
+                return
+            projection = Lifecycle(self.journal, {})
+            projection._snapshot()
+            fields = projection._status_fields()
+            requests = self.delivery._requests(projection.events)
+            self.current = projection.head, fields, requests
+
+    def read(self, context):
+        if context.task != self.journal.task_id:
+            raise PermissionError("Status request belongs to another task")
+        _, fields, requests = self.current
+        return deepcopy(dict(fields, pending=self.delivery.pending(requests=requests)))
 
 
 class Service:
@@ -26,6 +56,11 @@ class Service:
         self.remote = remote
         self.policy = policy
         self.merger_ids = merger_ids
+        self.views = {}
+
+    def warm(self):
+        """Pin each authorized local task before announcing readiness."""
+        self.views = {task: _LocalStatus(Journal(self.root, task)) for task in self.registry.tasks()}
 
     def handle(self, message):
         fields = {"token", "task", "operation_id", "action", "data"}
@@ -40,14 +75,22 @@ class Service:
                          "action", "session", "user", "operation_id", "task", "binding"}:
             raise PermissionError("Identity fields are service-owned")
         settings = self.registry.resolve(context.binding())
+        view = self.views.get(context.task)
+        if view is None:
+            view = self.views.setdefault(context.task, _LocalStatus(Journal(self.root, context.task)))
+        if action == "status":
+            return view.read(context)
         journal = Journal(self.root, context.task, self.remote)
         flow = Lifecycle(journal, {context.actor: context.roles}, self.policy,
                          trusted_repositories(settings), self.merger_ids,
                          settings.get("SIMPLE_PM_PLANE_ITEM"), context=context)
-        if self.remote:
-            with git_session(journal, settings):
-                return flow.apply(action, context.actor, **data)
-        return flow.apply(action, context.actor, **data)
+        try:
+            if self.remote:
+                with git_session(journal, settings):
+                    return flow.apply(action, context.actor, **data)
+            return flow.apply(action, context.actor, **data)
+        finally:
+            view.refresh()
 
     def _reply(self, message):
         try:
@@ -155,6 +198,9 @@ class Service:
     def deliver(self, stop, interval):
         """Run one pass at startup and poll the persistent journal without an agent."""
         workers = {}
+        if self.remote:
+            from .background import BackgroundReader
+            reader = BackgroundReader(self.root, self.registry, self.remote)
         while not stop.is_set():
             for task in self.registry.tasks():
                 if stop.is_set():
@@ -163,7 +209,19 @@ class Service:
                     if task not in workers:
                         workers[task] = Delivery(Journal(self.root, task, self.remote),
                                                  resolver=self.registry.resolve, stopping=stop.is_set)
-                    workers[task].process()
+                    if self.remote:
+                        try:
+                            reader.refresh(task)
+                        finally:
+                            if task in self.views:
+                                self.views[task].refresh()
+                    if stop.is_set():
+                        return
+                    try:
+                        workers[task].process()
+                    finally:
+                        if task in self.views:
+                            self.views[task].refresh()
                 except Exception as error:
                     print(f"Delivery unavailable for {task}: {type(error).__name__}",
                           file=sys.stderr, flush=True)
@@ -210,6 +268,11 @@ def main():
                           json.loads(os.environ.get("SIMPLE_PM_ALLOWED_MERGER_IDS", "[]")))
     except (KeyError, TypeError, ValueError, OSError):
         parser.exit(2, "Invalid service configuration\n")
+    if not args.worker_only:
+        try:
+            service.warm()
+        except Exception as error:
+            parser.exit(2, f"Cannot load service journal: {type(error).__name__}\n")
     if os.name == "nt":
         from .service_control import ServiceControl
         try:
