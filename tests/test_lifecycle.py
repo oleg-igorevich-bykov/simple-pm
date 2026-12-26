@@ -1,5 +1,4 @@
 import json
-import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -59,7 +58,8 @@ class LifecycleTest(unittest.TestCase):
         _git(self.root, "remote", "add", "origin", str(remote))
         self.journal = Journal(self.root, "CSV", "origin")
         self.flow = Lifecycle(self.journal, self.roles)
-        with patch.dict(os.environ, {"SIMPLE_PM_GITEA_REMOTE": str(remote)}):
+        with patch("simple_pm.transports.os", environ={"SIMPLE_PM_GITEA_REMOTE": str(remote),
+                                                       "SIMPLE_PM_GITEA_APPROVAL_REF": "refs/heads/approved"}):
             self.plan()
             revision = self.document()
             self.flow.apply("report", "qa", revision=revision, results=self.passed)

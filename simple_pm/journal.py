@@ -151,7 +151,7 @@ class Journal:
         return _git(self.root, "merge-base", "--is-ancestor", older, newer,
                     allowed=(0, 1)).returncode == 0
 
-    def sync(self):
+    def sync(self, publish=True):
         """Fast-forward one side. A divergent history requires explicit resolution."""
         local = self.head()
         if self.remote is None:
@@ -168,7 +168,8 @@ class Journal:
                 return remote
             if not self._ancestor(remote, local):
                 raise JournalConflict("Local and remote journals diverged")
-        self._push(remote, local)
+        if publish:
+            self._push(remote, local)
         return local
 
     def _push(self, remote, local):

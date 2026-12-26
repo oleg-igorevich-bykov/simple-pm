@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from adapters.http import ApiError
 from simple_pm.journal import Journal, JournalConflict, JournalUnavailable, _git, _text
-from simple_pm.transports import Transport, validate
+from simple_pm.transports import Transport, check_acceptance, validate
 
 
 DEFAULT_TIMEOUT = 300
@@ -68,6 +68,8 @@ class Delivery:
 
     def enqueue(self, operation, payload, request_id, depends_on=(), actor="worker"):
         validate(operation, payload)
+        if operation == "plane.sync" and payload["state"] == "Done":
+            check_acceptance(self.journal, payload, request_id)
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
             raise ValueError("Invalid delivery request ID")
         if not isinstance(depends_on, (list, tuple)):
@@ -129,7 +131,10 @@ class Delivery:
                     # A Plane update may proceed with the Git host offline.
                     if request["operation"] != "plane.sync":
                         raise
-            result = self.transport.send(request["operation"], request["payload"])
+            if isinstance(self.transport, Transport):
+                result = self.transport.send(request["operation"], request["payload"], request_id=key)
+            else:
+                result = self.transport.send(request["operation"], request["payload"])
         except (OSError, JournalUnavailable, ValueError, KeyError, TypeError) as error:
             transient = isinstance(error, (OSError, JournalUnavailable))
             reason = type(error).__name__
@@ -184,18 +189,33 @@ class Delivery:
     def wait(self, request_id, timeout=None):
         if timeout is None:
             timeout = self.timeout
-        request = self._requests()[request_id]
-        deadline = request.get("since", self.clock()) + timeout
+        requests = self._requests()
+        request = requests[request_id]
+        dependencies = {request_id}
+        for key in reversed(requests):
+            if key in dependencies and requests[key]["status"] != "confirmed":
+                dependencies.update(requests[key]["depends_on"])
+        deadline = self.clock() + timeout
         while request["status"] not in {"confirmed", "blocked"}:
-            self.process()
-            request = self._requests()[request_id]
-            if request["status"] in {"confirmed", "blocked"}:
-                break
             now = self.clock()
+            pending = [requests[key] for key in dependencies if requests[key]["status"] != "confirmed"]
+            for entry in pending:
+                if entry["status"] == "blocked":
+                    return {**request, "status": "blocked", "reason": entry["reason"]}
+                if "since" in entry:
+                    deadline = min(deadline, entry["since"] + timeout)
             if now >= deadline:
                 return {**request, "status": "local"}
-            print(message(request, now), file=sys.stderr, flush=True)
-            self.sleep(min(deadline - now, max(1, request["next_at"] - now)))
+            ready = [entry for entry in pending if all(
+                requests[dep]["status"] == "confirmed" for dep in entry["depends_on"])]
+            next_request = min(ready, key=lambda entry: entry["next_at"])
+            if next_request["next_at"] > now:
+                print(message(next_request, now), file=sys.stderr, flush=True)
+                self.sleep(min(deadline, next_request["next_at"]) - now)
+            elif not self.process():
+                self.sleep(min(1, max(0, deadline - self.clock())))
+            requests = self._requests()
+            request = requests[request_id]
         return request
 
 

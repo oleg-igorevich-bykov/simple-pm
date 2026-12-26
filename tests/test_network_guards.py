@@ -48,7 +48,7 @@ class NetworkGuards(unittest.TestCase):
         self.gitea = Mock()
 
     def act(self):
-        with patch.dict(os.environ, SIMPLE_PM_OWNER_ACTORS="owner"), patch(
+        with patch("simple_pm.network.os", SimpleNamespace(environ={"SIMPLE_PM_OWNER_ACTORS": "owner"})), patch(
                 "simple_pm.network.document", side_effect=[self.approval, self.plan, self.task]):
             return execute(SimpleNamespace(project=self.project), self.refs, self.plane, self.gitea, self.args)
 

@@ -1,5 +1,4 @@
 import io
-import os
 import subprocess
 import tempfile
 import unittest
@@ -56,6 +55,8 @@ class DeliveryTests(unittest.TestCase):
         queue.enqueue("plane.sync", dict(PAYLOAD, item=str(UUID(int=3))), "label", ["state"])
         self.assertEqual(queue.process()[0]["status"], "retry")
         advance(100)
+        dependent = restart().wait("label")
+        self.assertEqual((dependent["status"], self.now), ("local", 1300))
         waiting = restart().wait("state")
         self.assertEqual(waiting["status"], "local")
         self.assertEqual((self.now, waiting["next_at"]), (1300, 1600))
@@ -92,8 +93,8 @@ class DeliveryTests(unittest.TestCase):
         payload = dict(ref="refs/heads/spm/topic", revision=revision)
         queue.enqueue("git.push", payload, "publish")
         self.assertEqual(self.git("-C", self.repo, "rev-parse", f"refs/simple-pm/pins/T/{revision}"), revision)
-        with patch.dict(os.environ, SIMPLE_PM_GITEA_REMOTE=str(self.remote),
-                        SIMPLE_PM_GITEA_APPROVAL_REF="refs/heads/approved"):
+        with patch("simple_pm.transports.os", environ={"SIMPLE_PM_GITEA_REMOTE": str(self.remote),
+                                                       "SIMPLE_PM_GITEA_APPROVAL_REF": "refs/heads/approved"}):
             self.assertEqual(queue.process()[0]["status"], "confirmed")
         self.assertEqual(self.git("-C", self.remote, "rev-parse", payload["ref"]), revision)
         self.git("clone", self.remote, self.root / "new")
@@ -101,6 +102,39 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(clean.process(), [])
         self.assertEqual(clean.pending(), [])
         self.assertEqual(clean.journal.events(), self.journal.events())
+
+    def test_shared_task_branch_already_contains_result(self):
+        ref = "refs/heads/task"
+        for subject in ("First", "Second"):
+            self.git("-C", self.repo, "-c", "user.name=QA", "-c", "user.email=qa@example.invalid",
+                     "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", subject)
+        older = self.git("-C", self.repo, "rev-parse", "HEAD^")
+        newest = self.git("-C", self.repo, "rev-parse", "HEAD")
+        self.git("-C", self.repo, "push", "origin", f"{newest}:{ref}")
+        queue = Delivery(self.journal)
+        queue.enqueue("git.push", dict(ref=ref, revision=older), "materials")
+        with patch("simple_pm.transports.os", environ={"SIMPLE_PM_GITEA_REMOTE": str(self.remote),
+                                                       "SIMPLE_PM_GITEA_APPROVAL_REF": "refs/heads/approved"}):
+            self.assertEqual(queue.process()[0]["status"], "confirmed")
+        self.assertEqual(self.git("-C", self.remote, "rev-parse", ref), newest)
+
+    def test_done_requires_current_decision_for_the_same_card(self):
+        queue = Delivery(self.journal)
+        payload = dict(item=ITEM, state="Done", expected_state="Acceptance Review",
+                       revision="a" * 40, materials_path="result.yaml")
+        with self.assertRaises(ValueError):
+            queue.enqueue("plane.sync", payload, "close")
+        self.journal.append("acceptance.decided", "bot", dict(
+            decision="accepted", role="automation", automatic=True, plane_item=ITEM, plane_request="close",
+            materials_sha=payload["revision"], materials_path=payload["materials_path"]))
+        payload["journal_revision"] = self.journal.head()
+        with self.assertRaises(ValueError):
+            queue.enqueue("plane.sync", dict(payload, item=str(UUID(int=3))), "close")
+        with self.assertRaises(ValueError):
+            queue.enqueue("plane.sync", dict(payload, revision="b" * 40), "close")
+        queue.enqueue("plane.sync", payload, "close")
+        self.journal.append("replanning.activated", "planner", {})
+        self.assertEqual(queue.process()[0]["status"], "blocked")
 
     def test_lost_creation_response_reconciles_exact_pull(self):
         repo = Gitea("https://git.example", "owner/repo", "")

@@ -26,9 +26,7 @@ class NetworkTest(TestCase):
         with TemporaryDirectory() as temp:
             directory = Path(temp)
             remote, first, second = [directory / name for name in ("remote", "first", "second")]
-            fixture_env = {key: value for key, value in os.environ.items()
-                           if not key.upper().startswith("GIT_CONFIG_")}
-            fixture_env["SIMPLE_PM_OWNER_ACTORS"] = "owner"
+            fixture_env = {**os.environ, "SIMPLE_PM_OWNER_ACTORS": "owner"}
 
             def git(root, *args):
                 result = subprocess.run(["git", "-C", str(root), *args], text=True,
@@ -103,7 +101,7 @@ class NetworkTest(TestCase):
                 args = dict(action=action, actor=actor, request_id=request_id, revision=revision,
                             approval="approval.json", task="task.json", run=None, recipient=None)
                 args.update(kwargs)
-                with patch.dict(os.environ, fixture_env, clear=True):
+                with patch("simple_pm.network.os", SimpleNamespace(environ=fixture_env)):
                     return execute(Workflow(checkout), refs, tracker, None, SimpleNamespace(**args))
 
             act(first, "publish", "owner", "publish1", approved)
