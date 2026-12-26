@@ -3,8 +3,9 @@ from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
 from uuid import UUID
+from unittest.mock import patch
 
-from adapters.gitea import Gitea, RunRef
+from adapters.gitea import Gitea, RunConflict, RunRef
 from adapters.http import origin
 from adapters.plane import Plane
 
@@ -21,6 +22,34 @@ class FakeApi:
 
 
 class AdaptersTest(unittest.TestCase):
+    def test_fixture_number_survives_failed_read_and_closure_requires_confirmation(self):
+        class PullApi:
+            state = "open"
+
+            def request(self, method, path, body=None):
+                if method == "POST":
+                    return {"number": 5}
+                if method == "GET":
+                    return {"merged": False, "state": self.state}
+
+        api = PullApi()
+        repo = Gitea("https://git.example", "example/repo", "", api)
+        number = repo.create_pull_number("Fixture", "fixture", "main")
+        self.assertEqual(number, 5)
+        with self.assertRaises(KeyError):
+            repo.pull(number)
+        with self.assertRaisesRegex(ValueError, "closure"):
+            repo.close_fixture_pull(number)
+        api.state = "closed"
+        repo.close_fixture_pull(number)
+
+    def test_git_failure_is_not_a_claim_conflict(self):
+        refs = RunRef(".", "https://git.example/example/repo.git")
+        with patch.object(refs, "_git", side_effect=ValueError("Transport")):
+            with self.assertRaisesRegex(ValueError, "Transport") as caught:
+                refs.transition("T", "start", "q", "qa", "a" * 40, expected_ref=None)
+            self.assertNotIsInstance(caught.exception, RunConflict)
+
     def test_plane_queue(self):
         plane = Plane("https://tracker.example", "example", UUID(int=1), "", FakeApi())
         self.assertEqual(plane.queue()[0]["state"], "In Progress")
@@ -125,11 +154,22 @@ class AdaptersTest(unittest.TestCase):
             revision = "a" * 40
             first = left.transition("T1", "start", "r1", "codex", revision, expected_ref=None)
             self.assertEqual(right.transition("T1", "start", "r1", "codex", revision, expected_ref=None), first)
-            with self.assertRaises(ValueError):
-                right.transition("T1", "start", "r2", "opencode", revision)
+            with self.assertRaises(RunConflict):
+                right.transition("T1", "start", "r2", "opencode", revision, expected_ref=None)
             left.transition("T1", "transfer", "r3", "codex", revision, run=first["run"], recipient="opencode")
             second = right.transition("T1", "start", "r4", "opencode", revision)
             with self.assertRaisesRegex(ValueError, "earlier"):
                 left.transition("T1", "start", "r1", "codex", revision)
             right.transition("T1", "finish", "r5", "opencode", revision, run=second["run"])
             self.assertEqual(left.transition("T1", "accept", "r6", "owner", revision)["state"], "accepted")
+
+    def test_old_request_in_long_history_uses_two_git_processes(self):
+        refs = RunRef(".", "https://git.example/example/repo.git")
+        commits = [f"{i:040x}" for i in range(1000)]
+        records = []
+        for i, commit in enumerate(commits):
+            data = '{"request_id":"request-%s"}' % i
+            records.append(f"{commit} blob {len(data)}\n{data}\n")
+        with patch.object(refs, "_git", side_effect=["\n".join(commits), "".join(records)]) as git:
+            self.assertTrue(refs._request_used(commits[0], "request-999"))
+            self.assertEqual(git.call_count, 2)

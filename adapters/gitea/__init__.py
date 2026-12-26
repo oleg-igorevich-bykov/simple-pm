@@ -59,9 +59,9 @@ class Gitea:
         return pr["number"]
 
     def close_fixture_pull(self, number):
-        current = self.pull(number)
-        if current["merged"]:
-            raise ValueError("Fixture pull request is already merged")
+        current = self._pull_record(number)
+        if current.get("merged") is not False:
+            raise ValueError("Fixture pull request is merged or missing merge state")
         self.api.request("PATCH", f"{self.path}/pulls/{number}", {"state": "closed"})
         closed = self._pull_record(number)
         if closed.get("state") != "closed" or closed.get("merged") is not False:
