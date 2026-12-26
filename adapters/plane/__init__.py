@@ -1,6 +1,7 @@
 """Plane CE work item operations."""
 import html
 import re
+from html.parser import HTMLParser
 from urllib.parse import urlencode
 from uuid import UUID
 
@@ -21,6 +22,18 @@ LABEL_VALUES = {
     "verification": ("self", "independent"),
     "client": ("codex", "opencode"),
 }
+
+
+class _Anchors(HTMLParser):
+    def __init__(self, description):
+        super().__init__()
+        self.hrefs = set()
+        self.feed(description or "")
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.hrefs.add(dict(attrs).get("href"))
 
 
 class Plane:
@@ -51,25 +64,38 @@ class Plane:
                  "state": states.get(row["state"]), "labels": row.get("labels", [])}
                 for row in self.list("work-items")]
 
-    def links(self, item, gitea, revision, path):
+    def _patch(self, target, current, changes):
+        latest = self.api.request("GET", target)
+        if any(current.get(key) != latest.get(key) for key in ("state", "labels", "description_html")):
+            raise ValueError("Plane item changed during synchronization")
+        self.api.request("PATCH", target, changes)
+        return self.api.request("GET", target)
+
+    def links(self, item, gitea, revision, path, expected_state=None):
         url = gitea.commit_link(revision, path)
-        target = self.root + f"work-items/{UUID(item)}/"
+        target = self.root + f"work-items/{UUID(str(item))}/"
         current = self.api.request("GET", target)
+        if expected_state is not None and current["state"] != expected_state:
+            raise ValueError("Plane decision changed")
         marker = f'<a href="{html.escape(url, quote=True)}">Gitea</a>'
         previous = current.get("description_html") or ""
-        if html.escape(url, quote=True) not in previous:
-            self.api.request("PATCH", target, {"description_html": previous + f"<p>{marker}</p>"})
+        if url not in _Anchors(previous).hrefs:
+            checked = self._patch(target, current, {"description_html": previous + f"<p>{marker}</p>"})
+            if url not in _Anchors(checked.get("description_html")).hrefs:
+                raise ValueError("Plane did not confirm the link")
         return {"url": url}
 
     def sync(self, item, state, gitea=None, revision=None, materials_path=None, pr_number=None,
              role=None, environment=None, reason=None, verification=None, allow_completed=False,
-             client=None, run_id=None, journal_revision=None):
+             client=None, run_id=None, journal_revision=None, expected_state=None):
         """Mirror management fields from an already confirmed workflow event."""
         selected = [row for row in self.list("states") if row["name"] == state]
         if len(selected) != 1 or (selected[0]["group"] == "completed" and not allow_completed):
             raise ValueError("The target state is unavailable or requires a confirmed acceptance")
         target = self.root + f"work-items/{UUID(str(item))}/"
         current = self.api.request("GET", target)
+        if expected_state is not None and current["state"] != expected_state:
+            raise ValueError("Plane decision changed")
         new_state = selected[0]["id"]
         updates = {"state": new_state} if current["state"] != new_state else {}
         fields = {"role": role, "environment": environment, "reason": reason, "verification": verification,
@@ -105,17 +131,17 @@ class Plane:
                 raise ValueError("A run identifier and journal commit are required")
             links[gitea.commit_link(journal_revision, "run.json")] = f"Журнал запуска {run_id}"
         description = current.get("description_html") or ""
+        existing = _Anchors(description).hrefs
         for link, title in links.items():
             safe = html.escape(link, quote=True)
-            if safe not in description:
+            if link not in existing:
                 description += f'<p><a href="{safe}">{html.escape(title)}</a></p>'
         if description != (current.get("description_html") or ""):
             updates["description_html"] = description
         if updates:
-            self.api.request("PATCH", target, updates)
-            checked = self.api.request("GET", target)
+            checked = self._patch(target, current, updates)
             if (checked["state"] != new_state or ("labels" in updates and label_ids != set(checked.get("labels") or []))
-                    or any(html.escape(link, quote=True) not in (checked.get("description_html") or "") for link in links)):
+                    or not links.keys() <= _Anchors(checked.get("description_html")).hrefs):
                 raise ValueError("Plane did not confirm the update")
         return {"state": state, "links": list(links), "changed": bool(updates)}
 
