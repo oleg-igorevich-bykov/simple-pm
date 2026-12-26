@@ -60,11 +60,16 @@ class Gitea:
     def confirmed_merge(self, number, checked_head, allowed_merger_ids, mode):
         if mode != "confirmed_merge":
             raise ValueError("This project requires explicit manual acceptance")
+        if not isinstance(allowed_merger_ids, (list, set)) or not allowed_merger_ids or any(
+                type(owner) is not int or owner <= 0 for owner in allowed_merger_ids):
+            raise ValueError("allowed_merger_ids must contain only positive integer IDs")
         pr = self._pull_record(number)
         info = self._pull_summary(number, pr)
         if not info["merged"] or info["head"] != sha(checked_head):
             raise ValueError("The verified revision was not merged")
-        if (pr.get("merged_by") or {}).get("id") not in allowed_merger_ids:
+        merged_by = pr.get("merged_by")
+        merger_id = merged_by.get("id") if isinstance(merged_by, dict) else None
+        if type(merger_id) is not int or merger_id <= 0 or merger_id not in allowed_merger_ids:
             raise ValueError("Gitea has not confirmed a merge by an authorized owner")
         return info
 

@@ -28,11 +28,29 @@ class AdaptersTest(unittest.TestCase):
     def test_gitea_confirmed_merge(self):
         repo = Gitea("https://git.example", "example/test", "", FakeApi())
         self.assertEqual(repo.confirmed_merge(1, "a" * 40, {12}, "confirmed_merge")["head"], "a" * 40)
+        self.assertTrue(repo.confirmed_merge(1, "a" * 40, [1, 12], "confirmed_merge")["merged"])
         for revision, owners, mode in (("b" * 40, {12}, "confirmed_merge"),
                                        ("a" * 40, {13}, "confirmed_merge"),
                                        ("a" * 40, {12}, "manual_plane")):
             with self.assertRaises(ValueError):
                 repo.confirmed_merge(1, revision, owners, mode)
+
+    def test_gitea_rejects_invalid_merger_ids(self):
+        class MergeApi:
+            def request(self, method, path, body=None):
+                return {"head": {"sha": "a" * 40}, "merged": True, "merged_by": self.merged_by}
+
+        api = MergeApi()
+        repo = Gitea("https://git.example", "example/test", "", api)
+        for merged_by in (None, {}, "owner", {"id": None}, {"id": True}, {"id": 1.0}, {"id": "1"}):
+            api.merged_by = merged_by
+            with self.subTest(merged_by=merged_by), self.assertRaises(ValueError):
+                repo.confirmed_merge(1, "a" * 40, [1], "confirmed_merge")
+        for merger_id, owners in ((None, [None]), (1, [True]), (1, [1, None]), (1, [1.0]),
+                                  (0, [0]), (-1, [-1]), (1, None), (1, []), (1, {1: "owner"})):
+            api.merged_by = {"id": merger_id}
+            with self.subTest(owners=owners), self.assertRaises(ValueError):
+                repo.confirmed_merge(1, "a" * 40, owners, "confirmed_merge")
 
     def test_origin_and_paths(self):
         repo = Gitea("https://git.example", "example/test", "", FakeApi())

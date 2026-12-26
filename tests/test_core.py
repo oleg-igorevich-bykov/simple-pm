@@ -19,6 +19,21 @@ class WorkflowTest(unittest.TestCase):
                      "task_digests": {"CSV-1": fingerprint(self.task)}}
         self.sha = "a" * 40
 
+    def test_confirmed_merge_requires_positive_integer_ids(self):
+        root = self.workflow.root
+        path = root / ".agents/project.yaml"
+        project = path.read_text(encoding="utf-8") + "acceptance: confirmed_merge\n"
+        for value in ("", "allowed_merger_ids: null", "allowed_merger_ids: []",
+                      "allowed_merger_ids: 1", "allowed_merger_ids: [1, null]",
+                      "allowed_merger_ids: [true]", "allowed_merger_ids: [0]",
+                      "allowed_merger_ids: [-1]", "allowed_merger_ids: ['1']",
+                      "allowed_merger_ids: [1.0]"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "allowed_merger_ids"):
+                path.write_text(project + value, encoding="utf-8")
+                Workflow(root)
+        path.write_text(project + "allowed_merger_ids: [1, 12]", encoding="utf-8")
+        self.assertEqual(Workflow(root).project["allowed_merger_ids"], [1, 12])
+
     def test_blocked_dependency_and_transfer_policy(self):
         blocked = {**self.task, "depends_on": ["CSV-2"]}
         plan = {**self.plan, "task_digests": {"CSV-1": fingerprint(blocked)}}

@@ -51,6 +51,11 @@ class Workflow:
             raise ValueError("Unknown execution mode")
         if self.project.get("acceptance", "manual_plane") not in {"manual_plane", "confirmed_merge"}:
             raise ValueError("Unknown acceptance mode")
+        if self.project.get("acceptance") == "confirmed_merge":
+            owners = self.project.get("allowed_merger_ids")
+            if not isinstance(owners, list) or not owners or any(
+                    type(owner) is not int or owner <= 0 for owner in owners):
+                raise ValueError("allowed_merger_ids must be a nonempty list of positive integers")
         if type(self.project.get("remote_self_check", False)) is not bool:
             raise ValueError("remote_self_check must be Boolean")
         for field in ("allowed_exports", "denied_exports"):
