@@ -18,6 +18,7 @@ class DependenciesTest(unittest.TestCase):
         self.calls = []
         self.failure = None
         self.ignore = False
+        self.version = "v2"
 
     def request(self, method, path, body=None):
         self.calls.append((method, path, body))
@@ -26,15 +27,22 @@ class DependenciesTest(unittest.TestCase):
                 self.assertEqual(method, "GET")
                 return dict(id=item, project=self.projects[item])
             expected = f"/api/v2/workspaces/demo/projects/{PROJECT}/work-items/{item}/dependencies/"
+            if self.version == "v1":
+                expected = self.client.root + f"work-items/{item}/relations/"
             if path != expected:
                 continue
             if method == "GET":
                 return self.rows[item]
-            self.assertEqual((method, item), ("POST", B))
-            self.assertEqual(body, {"relation_type": "blocked_by", "work_item_ids": [A]})
+            if self.version == "v1":
+                self.assertEqual((method, item), ("POST", A))
+                self.assertEqual(body, {"relation_type": "blocking", "issues": [B]})
+            else:
+                self.assertEqual((method, item), ("POST", B))
+                self.assertEqual(body, {"relation_type": "blocked_by", "work_item_ids": [A]})
             if not self.ignore:
-                self.rows[A]["blocking"].append(B)
-                self.rows[B]["blocked_by"].append(A)
+                for source, field, target in ((A, "blocking", B), (B, "blocked_by", A)):
+                    edge = dict(issue_id=target, project_id=PROJECT) if self.version == "v1" else target
+                    self.rows[source][field].append(edge)
             if self.failure:
                 raise self.failure
             return {}
@@ -92,3 +100,41 @@ class DependenciesTest(unittest.TestCase):
         with self.assertRaises(DependencyConflict):
             ensure_blocked_by(self.client, A, B, apply=True)
         self.assertEqual(self.writes(), 1)
+
+
+    def test_explicit_v1_create_after_timeout_and_retry(self):
+        self.version = "v1"
+        self.assertFalse(ensure_blocked_by(self.client, A, B, api_version="v1")["confirmed"])
+        self.assertEqual(self.writes(), 0)
+        self.failure = TimeoutError()
+        self.assertTrue(ensure_blocked_by(self.client, A, B, apply=True, api_version="v1")["reconciled"])
+        self.assertTrue(ensure_blocked_by(self.client, A, B, apply=True, api_version="v1")["confirmed"])
+        self.assertEqual(self.writes(), 1)
+        self.assertFalse(any("/api/v2/" in path for _, path, _ in self.calls))
+
+    def test_v1_self_reverse_conflict_and_project_checks(self):
+        self.version = "v1"
+        self.rows[B]["blocking"] = [dict(issue_id=A, project_id=PROJECT)]
+        self.rows[A]["blocked_by"] = [dict(issue_id=B, project_id=PROJECT)]
+        with self.assertRaises(DependencyConflict):
+            ensure_blocked_by(self.client, A, B, apply=True, api_version="v1")
+        self.rows[A] = dict(blocking=[dict(issue_id=B, project_id=OTHER)], blocked_by=[])
+        self.rows[B] = dict(blocking=[], blocked_by=[dict(issue_id=A, project_id=PROJECT)])
+        with self.assertRaises(DependencyConflict):
+            ensure_blocked_by(self.client, A, B, apply=True, api_version="v1")
+        self.rows[A]["blocking"] = []
+        with self.assertRaises(DependencyConflict):
+            ensure_blocked_by(self.client, A, B, apply=True, api_version="v1")
+        self.projects[B] = OTHER
+        with self.assertRaises(DependencyConflict):
+            ensure_blocked_by(self.client, A, B, apply=True, api_version="v1")
+        self.assertEqual(self.writes(), 0)
+
+    def test_v1_unavailable_stays_on_v1(self):
+        self.version = "v1"
+        self.ignore = True
+        self.failure = ApiError(405)
+        with self.assertRaisesRegex(DependencyUnavailable, "v1"):
+            ensure_blocked_by(self.client, A, B, apply=True, api_version="v1")
+        self.assertEqual(self.writes(), 1)
+        self.assertFalse(any("/api/v2/" in path for _, path, _ in self.calls))
