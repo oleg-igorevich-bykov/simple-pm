@@ -17,7 +17,7 @@ from .journal import Journal
 
 def _git(root, *args):
     result = subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, encoding="utf-8",
+        ["git", "-C", str(root), *args], capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         errors="surrogateescape", env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )

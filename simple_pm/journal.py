@@ -54,7 +54,8 @@ def _git(root, *args, content=None, allowed=(0,), index_file=None):
     try:
         result = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(root), *args],
-            input=content, capture_output=True, timeout=45,
+            input=content, stdin=subprocess.DEVNULL if content is None else None,
+            capture_output=True, timeout=45,
             env=environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired):
