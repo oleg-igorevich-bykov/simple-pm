@@ -1,6 +1,8 @@
 """Local Simple PM service. A trusted launcher owns the repository and profiles."""
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 import io
 import json
 import math
@@ -47,16 +49,74 @@ class Service:
                 return flow.apply(action, context.actor, **data)
         return flow.apply(action, context.actor, **data)
 
+    def _reply(self, message):
+        try:
+            result = self.handle(message)
+            return json.dumps(dict(ok=True, result=result), ensure_ascii=False)
+        except Exception as error:
+            return json.dumps(dict(ok=False, error=type(error).__name__))
+
     def serve(self, source, sink):
-        """A malformed line must not reveal request data or interrupt other users."""
-        for line in source:
-            try:
-                result = self.handle(json.loads(line))
-                reply = json.dumps({"ok": True, "result": result}, ensure_ascii=False)
-            except Exception as error:
-                reply = json.dumps({"ok": False, "error": type(error).__name__})
-            sink.write(reply + "\n")
-            sink.flush()
+        """Read independent tasks concurrently, retaining one ordered JSONL channel."""
+        replies = Queue(maxsize=8)
+        failures = []
+
+        def publish():
+            while True:
+                future = replies.get()
+                try:
+                    if future is None:
+                        return
+                    if not failures:
+                        sink.write(future.result() + "\n")
+                        sink.flush()
+                except Exception as error:
+                    # Keep draining the bounded queue so a broken pipe cannot
+                    # strand the accepting thread inside join() during shutdown.
+                    if not failures:
+                        failures.append(error)
+                finally:
+                    replies.task_done()
+
+        writer = Thread(target=publish, name="simple-pm-replies")
+        writer.start()
+        try:
+            with ExitStack() as resources:
+                lanes = [resources.enter_context(ThreadPoolExecutor(max_workers=1,
+                         thread_name_prefix=f"simple-pm-status-{i}")) for i in range(3)]
+                active = [[] for _ in lanes]
+                for line in source:
+                    if failures:
+                        break
+                    try:
+                        message = json.loads(line)
+                    except (TypeError, ValueError, RecursionError):
+                        message = None
+                    if (isinstance(message, dict) and message.get("action") == "status"
+                            and isinstance(message.get("task"), str)):
+                        # Git refs can alias by case on Windows. An occupied task
+                        # always stays on its existing serial lane.
+                        key = message["task"].casefold()
+                        for queue in active:
+                            queue[:] = [(k, f) for k, f in queue if not f.done()]
+                        lane = next((i for i, queue in enumerate(active) if any(k == key for k, _ in queue)),
+                                    min(range(len(active)), key=lambda i: len(active[i])))
+                        future = lanes[lane].submit(self._reply, message)
+                        active[lane].append((key, future))
+                    else:
+                        # A command can mutate the journal. Drain all earlier
+                        # reads before handling it, then admit the next request.
+                        replies.join()
+                        if failures:
+                            break
+                        future = Future()
+                        future.set_result(self._reply(message))
+                    replies.put(future)
+        finally:
+            replies.put(None)
+            writer.join()
+        if failures:
+            raise failures[0]
 
     def serve_until_stopped(self, stop):
         """Only this private reader may block. It never locks the interpreter's stdin buffer."""
