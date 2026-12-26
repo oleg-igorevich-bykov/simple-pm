@@ -89,6 +89,7 @@ class Journal:
         self.root = Path(root)
         self.task_id = task_id
         self._common_dir = None
+        self.observed_remote = None
         self.ref = f"refs/simple-pm/journal/{task_id}"
         self.remote_ref = f"refs/heads/simple-pm/journal/{task_id}"
         self.remote = None if remote is None else _required(os.fspath(remote))
@@ -219,11 +220,13 @@ class Journal:
     def _remote_head(self):
         found = _text(self.root, "ls-remote", "--refs", "--", self.remote, self.remote_ref)
         if not found:
+            self.observed_remote = None
             return None
         revision, ref = found.split()
         if ref != self.remote_ref:
             raise ValueError("Unexpected journal ref")
-        return sha(revision)
+        self.observed_remote = sha(revision)
+        return self.observed_remote
 
     def published(self):
         head = self.head()

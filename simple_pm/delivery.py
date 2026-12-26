@@ -140,12 +140,18 @@ class Delivery:
                 requests[key].update(data)
         return requests
 
-    def pending(self, events=None):
-        requests = self._requests(events).values()
-        for request in requests:
-            if request["status"] == "retry" and self.clock() - request["since"] >= self.timeout:
-                request["status"] = "local"
-        return [r for r in requests if r["status"] != "confirmed"]
+    def pending(self, events=None, requests=None):
+        if requests is None:
+            requests = self._requests(events)
+        result = []
+        now = self.clock()
+        for request in requests.values():
+            if request["status"] == "confirmed":
+                continue
+            if request["status"] == "retry" and now - request["since"] >= self.timeout:
+                request = dict(request, status="local")
+            result.append(request)
+        return result
 
     def _record(self, action, key, **fields):
         self._worker_view = None

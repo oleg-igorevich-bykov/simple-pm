@@ -128,6 +128,26 @@ class ContextRegistry:
         except (AttributeError, KeyError, TypeError, ValueError, PermissionError):
             raise CredentialsUnavailable("Original access unavailable") from None
 
+    def reader_binding(self, task):
+        """Choose once from trusted profiles with explicit task and read permissions."""
+        readers = {}
+        destinations = set()
+        for key, profile in self._profiles.items():
+            if (profile.get("enabled", True) is not True or not profile.get("token")
+                    or task not in _identifiers(profile["tasks"]) or "read" not in _identifiers(profile["roles"])):
+                continue
+            settings = profile["settings"]
+            if not settings.get("SIMPLE_PM_GITEA_TOKEN"):
+                continue
+            context = self._context(key, profile, "background-read", task)
+            destination = dict(context._destination)
+            destinations.add(tuple(destination["SIMPLE_PM_GITEA_" + name]
+                                   for name in ("URL", "REPOSITORY", "REMOTE")))
+            readers[key] = context.binding("status")
+        if not readers or len(destinations) != 1:
+            raise CredentialsUnavailable("Expected one trusted repository for background reading")
+        return readers[min(readers)]
+
     def tasks(self):
         return sorted({task for profile in self._profiles.values()
                        for task in _identifiers(profile["tasks"])})
