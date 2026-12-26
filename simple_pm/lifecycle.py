@@ -3,16 +3,19 @@ import argparse
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from uuid import uuid4
 
 from adapters.gitea import Gitea, sha
 from .core import fingerprint
+from .context import registry_from_environment
 from .delivery import Delivery
 from .journal import Journal, JournalUnavailable, _git, _required, _text
 from .materials import Materials
-from .transports import validate
-from .worktrees import check_run
+from .transports import git_session, validate
+from .transactions import commit_point
+from .worktrees import check_run, _exclusive
 
 
 _SECRET = re.compile(
@@ -28,11 +31,12 @@ def safe_text(value):
     return value
 
 
-def trusted_repositories():
-    name = os.environ.get("SIMPLE_PM_GITEA_REPOSITORY")
+def trusted_repositories(settings=None):
+    settings = os.environ if settings is None else settings
+    name = settings.get("SIMPLE_PM_GITEA_REPOSITORY")
     if not name:
         return {}
-    return {name: Gitea(os.environ["SIMPLE_PM_GITEA_URL"], name, os.environ["SIMPLE_PM_GITEA_TOKEN"])}
+    return {name: Gitea(settings["SIMPLE_PM_GITEA_URL"], name, settings["SIMPLE_PM_GITEA_TOKEN"])}
 
 
 def _id(value):
@@ -98,7 +102,7 @@ class Lifecycle:
              "close": "automation", "status": "read"}
 
     def __init__(self, journal, roles, policy="automatic", repositories=None, allowed_merger_ids=(),
-                 plane_item=None):
+                 plane_item=None, context=None):
         if policy not in ("automatic", "confirmed_merge", "manual_plane"):
             raise ValueError("Unknown acceptance policy")
         self.journal = journal
@@ -107,7 +111,9 @@ class Lifecycle:
         self.policy = policy
         self.repositories = repositories or {}
         self.allowed_merger_ids = allowed_merger_ids
-        self.plane_item = plane_item
+        self.context = context
+        self.publish_plane = bool(plane_item or context)
+        self.plane_item = None if plane_item is True else plane_item
 
     def _last(self, kind, **match):
         return next((event for event in reversed(self.events)
@@ -143,6 +149,10 @@ class Lifecycle:
                     self.blocked.pop(data["point"])
 
     def apply(self, action, actor, **data):
+        self.binding = None
+        if self.context is not None:
+            self.context.authorize(action, actor, self.journal.task_id)
+            self.binding = self.context.binding(action)
         role = self.roles.get(action)
         granted = self.permissions.get(_required(actor), [])
         if not role or not isinstance(granted, (list, tuple, set)) or not granted or (
@@ -161,11 +171,26 @@ class Lifecycle:
             self._snapshot()
         if action == "status":
             return self._status()
+        self.operation_id = self.context.operation_id if self.context else data.pop("operation_id", None)
+        self.operation_digest = None
+        if self.operation_id is not None:
+            if not re.fullmatch(r"[\w.-]{1,128}", safe_text(self.operation_id)):
+                raise ValueError("Invalid operation identifier")
+            self.operation_digest = fingerprint(dict(action=action, actor=actor, binding=self.binding, data=data))
+            finished = next((event for event in self.events if "materials_sha" in event["data"]
+                             and event["data"].get("operation_id") == self.operation_id), None)
+            if finished:
+                if finished["data"]["operation_digest"] != self.operation_digest:
+                    raise ValueError("Operation ID already used with different content")
+                return finished
+            pending = self._last("point.commit.requested", operation_id=self.operation_id)
+            if pending and pending["data"]["digest"] != self.operation_digest:
+                raise ValueError("Operation ID already used with different content")
         if self._last("task.completed"):
             raise ValueError("Task already completed")
         self.actor = actor
         self.version = _id(data.pop("version", self.active))
-        self.event_id = str(uuid4())
+        self.event_id = str(uuid4()) if self.operation_id is None else self.operation_digest[:32]
         if action != "propose":
             if self.version not in self.plans:
                 raise ValueError("Unknown plan version")
@@ -206,17 +231,22 @@ class Lifecycle:
         payload = dict(intent["payload"])
         if event["kind"] == "acceptance.decided" and intent["operation"] == "plane.sync":
             payload["journal_revision"] = event_sha
-        if intent["operation"] == "git.push" and self.journal.remote:
+        binding = event["data"].get("binding")
+        if intent["operation"] == "git.push" and self.journal.remote and binding is None:
             exists = _git(self.journal.root, "cat-file", "-e", f"{sha(payload['revision'])}^{{commit}}",
                           allowed=(0, 1, 128))
             if exists.returncode:
                 _git(self.journal.root, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
                      self.journal.remote, payload["ref"])
         Delivery(self.journal).enqueue(intent["operation"], payload, intent["request_id"],
-                                       intent["depends_on"], event["actor"])
+                                       intent["depends_on"], event["actor"], binding=binding)
 
     def _save(self, kind, data, *, shared=False):
         body = dict(data, version=self.version, criteria_digest=self.digest)
+        if self.operation_id:
+            body.update(operation_id=self.operation_id, operation_digest=self.operation_digest)
+        if self.binding:
+            body["binding"] = self.binding
         safe_text(json.dumps(body, ensure_ascii=False, allow_nan=False))
         safe_text(self.actor)
         path = f"{self.version}/{kind}/{self.event_id}.json"
@@ -233,7 +263,7 @@ class Lifecycle:
                 intents.append(dict(operation="git.push", payload=dict(ref="refs/heads/" + body["branch"],
                                                                       revision=body["revision"]),
                                     request_id="code-" + self.event_id, depends_on=[]))
-        if self.plane_item and kind in ("plan.proposed", "plan.reviewed", "point.completed", "pull.linked",
+        if self.publish_plane and kind in ("plan.proposed", "plan.reviewed", "point.completed", "pull.linked",
                                        "qa.reported", "acceptance.decided"):
             body.update(plane_request="plane-" + self.event_id, plane_item=self.plane_item)
             intents.append(self._notification(kind, body))
@@ -247,7 +277,7 @@ class Lifecycle:
         writer = self.journal.claim if shared else self.journal.append
         event = writer(kind, self.actor, body, event_id=self.event_id, expected=self.head)
         event_sha = self.journal.head()
-        if intents and kind == "acceptance.decided" and self.plane_item:
+        if intents and kind == "acceptance.decided" and self.publish_plane:
             # A concurrent writer may have appended another event since the claim.
             revisions = _text(self.journal.root, "rev-list", "--reverse", event_sha).splitlines()
             event_sha = revisions[len(self.events)]
@@ -294,15 +324,14 @@ class Lifecycle:
             raise ValueError("Expected an independent review of a new plan version")
         if decision not in ("approved", "returned"):
             raise ValueError("Unknown review decision")
-        request = self.plan.get("plane_request")
-        if request and not self._last("delivery.confirmed", request_id=request):
-            raise ValueError("Plan delivery is pending")
         return self._save("plan.reviewed", dict(decision=decision, reason=_required(reason),
                                                 proposal=proposal["event_id"]), shared=True)
 
     def _complete(self, point, result, next_step, branch=None, revision=None, run_id=None,
-                  finding=None, evidence=None):
+                  finding=None, evidence=None, files=None):
         _id(point)
+        _required(result)
+        _required(next_step)
         if self.blocked.get(point) or point in self.completed:
             raise ValueError("Point blocked or already completed")
         if finding:
@@ -317,15 +346,32 @@ class Lifecycle:
             if set(spec.get("depends_on", [])) - self.completed.keys():
                 raise ValueError("Unresolved point dependency")
             code = spec["code"]
+        if files is not None and (not code or revision is not None or not run_id or not self.operation_id):
+            raise ValueError("Managed commit requires code, an active run and operation ID without revision")
         run = self._last("worktree.claimed", point=point)
         if run or run_id:
             claim = check_run(self.events, point, self.actor, run_id, recover_finished=True)
             if not run or run["data"]["run_id"] != run_id or run["actor"] != self.actor or claim.get("preparing"):
                 raise ValueError("Expected an active claim for this executor")
+            if files is not None:
+                branch = claim["branch"] if branch is None else branch
             if code and branch != claim["branch"]:
                 raise ValueError("Point branch differs from the active run")
             if code and "sha" in claim and revision != claim["sha"]:
                 raise ValueError("Recovery requires the finished run revision")
+        if code and self.context and not re.fullmatch(r"spm/[A-Za-z0-9][A-Za-z0-9._/-]{0,200}", _required(branch)):
+            raise PermissionError("Expected a Simple PM execution branch")
+        if files is not None:
+            safe_text(json.dumps(dict(point=point, result=result, next_step=next_step, files=files,
+                                      evidence=evidence), ensure_ascii=False, allow_nan=False))
+            previous = self._last("point.commit.requested", operation_id=self.operation_id)
+            common = Path(_text(self.journal.root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            with _exclusive(common):
+                if self.journal.head() != self.head:
+                    raise ValueError("Journal changed before point commit")
+                revision = commit_point(self.journal, dict(claim, files=files), self.operation_id,
+                                        self.operation_digest, previous, self.head, self.binding)
+                self._snapshot()
         if code:
             _git(self.journal.root, "check-ref-format", f"refs/heads/{_required(branch)}")
             head = _text(self.journal.root, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}")
@@ -521,26 +567,51 @@ class Lifecycle:
                                                  if instruction else None), shared=True)
 
 
+def restore_deliveries(journal, resolver=None):
+    """A worker can reconstruct requests before the next incoming message."""
+    flow = Lifecycle(journal, {})
+    flow._snapshot()
+    return flow._restore_deliveries()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--remote")
+    parser.add_argument("--operation-id", help="Authenticate a service message with a token on stdin")
     parser.add_argument("task")
     parser.add_argument("action", choices=Lifecycle.roles)
     parser.add_argument("input", nargs="?", type=Path)
     args = parser.parse_args()
     try:
-        roles = json.loads(os.environ["SIMPLE_PM_ROLES_JSON"])
-        actor = os.environ["SIMPLE_PM_ACTOR"]
+        context = None
+        settings = os.environ
+        if args.operation_id:
+            registry = registry_from_environment()
+            context = registry.authenticate(sys.stdin.readline().rstrip("\r\n"), args.operation_id, args.task)
+            context.authorize(args.action, context.actor, args.task)
+            settings = registry.resolve(context.binding())
+            actor = context.actor
+            roles = {actor: context.roles}
+        else:
+            if "SIMPLE_PM_PROFILES_JSON" in os.environ:
+                raise PermissionError("Profile authentication requires an operation ID")
+            roles = json.loads(os.environ["SIMPLE_PM_ROLES_JSON"])
+            actor = os.environ["SIMPLE_PM_ACTOR"]
         journal = Journal(args.root, args.task, args.remote)
-        repositories = trusted_repositories()
+        repositories = trusted_repositories(settings)
         policy = os.environ.get("SIMPLE_PM_ACCEPTANCE", "automatic")
         owners = json.loads(os.environ.get("SIMPLE_PM_ALLOWED_MERGER_IDS", "[]"))
-        flow = Lifecycle(journal, roles, policy, repositories, owners, os.environ.get("SIMPLE_PM_PLANE_ITEM"))
+        flow = Lifecycle(journal, roles, policy, repositories, owners, settings.get("SIMPLE_PM_PLANE_ITEM"), context=context)
         data = json.loads(args.input.read_text(encoding="utf-8")) if args.input else {}
         if not isinstance(data, dict):
             raise ValueError("Expected a JSON object")
-        print(json.dumps(flow.apply(args.action, actor, **data), ensure_ascii=False))
+        if context and journal.remote:
+            with git_session(journal, settings):
+                response = flow.apply(args.action, actor, **data)
+        else:
+            response = flow.apply(args.action, actor, **data)
+        print(json.dumps(response, ensure_ascii=False))
     except (KeyError, TypeError, ValueError, OSError, JournalUnavailable) as error:
         parser.exit(2, str(error) + "\n")
 

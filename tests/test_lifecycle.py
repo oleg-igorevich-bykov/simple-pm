@@ -4,7 +4,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from simple_pm.context import ContextRegistry
 from simple_pm.delivery import Delivery
+from simple_pm.service import Service
 from simple_pm.journal import Journal, JournalConflict, _git, _text
 from simple_pm.lifecycle import Lifecycle
 from simple_pm.materials import Materials
@@ -150,6 +152,55 @@ class LifecycleTest(unittest.TestCase):
         reports = [e["data"] for e in self.journal.events() if e["kind"] == "qa.reported"]
         self.assertEqual([item["outcome"] for item in reports], ["failed", "failed", "passed", "passed"])
         self.assertEqual(len({item["criteria_digest"] for item in reports}), 1)
+
+    def test_accept_and_correct_before_plane_has_an_item(self):
+        profiles = {actor: dict(user="user", agent=actor, token="key-" + actor, session="session-" + actor,
+                                tasks=["CSV"], roles=[*roles, "read"], settings={})
+                    for actor, roles in self.roles.items()}
+        registry = ContextRegistry(profiles)
+        service = Service(self.root, registry)
+        calls = []
+
+        def send(action, actor, **data):
+            calls.append(action)
+            return service.handle(dict(token="key-" + actor, task="CSV", operation_id=f"op-{len(calls)}",
+                                       action=action, data=data))
+
+        def handoff(revision):
+            self.repo.heads[8] = revision
+            send("link", "dev", pull="api", number=8, revision=revision, environment="fixture",
+                 commands=["run"], constraints="Private fixture", evidence="Test report")
+
+        with patch("simple_pm.service.trusted_repositories", return_value={"demo/app": self.repo}), \
+                patch("simple_pm.transports.Transport.send", side_effect=AssertionError("synchronous delivery")):
+            send("propose", "plan", version="v1", points={"p": {**self.points["p"], "code": True}},
+                 criteria=self.criteria, pulls={"api": dict(repository="demo/app", points=["p"], base="main")})
+            send("review", "review", version="v1", decision="approved", reason="Reviewed")
+            initial = self.commit("first")
+            for branch in ("main", "approved"):
+                with self.subTest(branch=branch), self.assertRaises(PermissionError):
+                    send("complete", "dev", point="p", revision=initial, branch=branch,
+                         result="Denied", next_step="QA")
+            _git(self.root, "switch", "-c", "spm/csv")
+            send("complete", "dev", point="p", revision=initial, branch="spm/csv", result="First", next_step="QA")
+            handoff(initial)
+            failed = dict(state="failed", actual="2", evidence="report", problem="Sum",
+                          expected="3", reproduce="sum(1,2)")
+            report = send("report", "qa", pull="api", revision=initial, results={"c": failed})
+            service = Service(self.root, registry)
+            corrected = self.commit("corrected")
+            send("complete", "dev", point="fix", finding=report["event_id"], revision=corrected, branch="spm/csv",
+                 result="Fixed", next_step="Repeat QA")
+            handoff(corrected)
+            send("report", "qa", pull="api", revision=corrected, results=self.passed)
+            decision = send("accept", "bot")
+            self.assertEqual(decision["data"]["decision"], "accepted")
+            send("close", "bot")
+            state = send("status", "bot")
+            self.assertTrue(state["closed"])
+            self.assertEqual(len(state["pending"]), 9)
+            self.assertTrue(all(op["operation"] == "plane.sync" and op["payload"]["item"] is None
+                                for op in state["pending"]))
 
     def test_shared_materials_use_private_index_and_orphan_history(self):
         self.commit("code")

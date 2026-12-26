@@ -50,7 +50,8 @@ class Materials:
                          ("update-index", "--add", "--cacheinfo", "100644", blob, path),
                          ("write-tree",)):
                 result = subprocess.run(["git", "--no-replace-objects", "-C", str(self.root), *args],
-                                        env=env, timeout=45, capture_output=True)
+                                        env=env, timeout=45, capture_output=True,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 if result.returncode:
                     raise JournalUnavailable(f"Cannot prepare material: {args[0]}")
             return sha(result.stdout.decode().strip())

@@ -3,6 +3,8 @@ import json
 import os
 import re
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -18,12 +20,42 @@ class JournalUnavailable(RuntimeError):
     """Git could not confirm storage or publication."""
 
 
-def _git(root, *args, content=None, allowed=(0,)):
+_git_config = ContextVar("git_config", default=None)
+
+
+@contextmanager
+def git_config(options):
+    """Pass per-operation Git configuration by environment without mutating the process."""
+    handle = _git_config.set(options)
+    try:
+        yield
+    finally:
+        _git_config.reset(handle)
+
+
+def _git_environment():
+    options = _git_config.get()
+    if options is None:
+        return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("GIT_", "SIMPLE_PM_", "SSH_ASKPASS"))}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT=str(len(options)))
+    for index, (key, value) in enumerate(options):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    return env
+
+
+def _git(root, *args, content=None, allowed=(0,), index_file=None):
+    environment = _git_environment()
+    if index_file is not None:
+        environment["GIT_INDEX_FILE"] = str(index_file)
     try:
         result = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(root), *args],
             input=content, capture_output=True, timeout=45,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            env=environment, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired):
         raise JournalUnavailable(f"Git {args[0]} unavailable") from None
