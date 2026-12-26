@@ -48,6 +48,7 @@ class Instructions:
         if not self.version or self.lifecycle._last("task.completed"):
             raise ValueError("Expected an active plan before closure")
         self.plan = self.lifecycle.plans[self.version]["data"]
+        self.lifecycle.plan = self.plan
 
     def _save(self, kind, actor, **data):
         return self.journal.claim(kind, actor, {**data, "version": self.version},
