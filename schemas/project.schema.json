@@ -1,39 +1,51 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "required": [
-    "id",
-    "profile",
-    "tracker",
-    "repository"
-  ],
+  "required": ["id", "profile", "tracker", "repository"],
   "properties": {
-    "id": {
-      "type": "string"
+    "id": {"type": "string", "pattern": "\\S"},
+    "profile": {"enum": ["generic", "1c"]},
+    "default_mode": {"enum": ["local", "distributed", "remote"]},
+    "tracker": {"type": "object", "minProperties": 1},
+    "repository": {"type": "object", "minProperties": 1},
+    "acceptance": {"enum": ["manual_plane", "confirmed_merge"]},
+    "allowed_merger_ids": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1}},
+    "remote_self_check": {"type": "boolean"},
+    "allowed_exports": {"$ref": "#/$defs/strings"},
+    "denied_exports": {"$ref": "#/$defs/strings"}
+  },
+  "$defs": {
+    "strings": {"type": "array", "items": {"type": "string", "pattern": "\\S"}},
+    "origin": {"type": "string", "pattern": "^https://[^/@?# ]+/?$"}
+  },
+  "allOf": [
+    {
+      "if": {"required": ["acceptance"], "properties": {"acceptance": {"const": "confirmed_merge"}}},
+      "then": {"required": ["allowed_merger_ids"]}
     },
-    "profile": {
-      "enum": [
-        "generic",
-        "1c"
-      ]
-    },
-    "default_mode": {
-      "enum": [
-        "local",
-        "distributed",
-        "remote"
-      ]
-    },
-    "tracker": {
-      "type": "object"
-    },
-    "repository": {
-      "type": "object"
-    },
-    "allowed_exports": {
-      "type": "array",
-      "items": {
-        "type": "string"
+    {
+      "if": {"required": ["default_mode"], "properties": {"default_mode": {"enum": ["distributed", "remote"]}}},
+      "then": {
+        "properties": {
+          "tracker": {
+            "required": ["url", "workspace", "project"],
+            "properties": {
+              "url": {"$ref": "#/$defs/origin"},
+              "workspace": {"type": "string", "pattern": "^[^/\\\\ ]+$"},
+              "project": {"type": "string", "format": "uuid"}
+            }
+          },
+          "repository": {
+            "required": ["url", "api_url", "repository", "approval_ref"],
+            "properties": {
+              "url": {"type": "string", "pattern": "^https://[^@?# ]+$"},
+              "api_url": {"$ref": "#/$defs/origin"},
+              "repository": {"type": "string", "pattern": "^[^/ ]+/[^/ ]+$"},
+              "approval_ref": {"type": "string", "pattern": "^refs/heads/[\\w./-]+$"}
+            }
+          }
+        }
       }
     }
-  }
+  ]
 }

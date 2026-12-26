@@ -1,40 +1,30 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "required": [
-    "id",
-    "plan",
-    "version"
-  ],
+  "required": ["id", "plan", "version"],
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "strings": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+    "networkId": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$"}
+  },
   "properties": {
-    "id": {
-      "type": "string"
-    },
-    "plan": {
-      "type": "string"
-    },
-    "version": {
-      "type": "string"
-    },
-    "mode": {
-      "enum": [
-        "local",
-        "distributed",
-        "remote"
-      ]
-    },
-    "depends_on": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "kind": {
-      "enum": [
-        "development",
-        "experiment",
-        "documentation",
-        "screenshots"
-      ]
+    "id": {"$ref": "#/$defs/text"},
+    "plan": {"$ref": "#/$defs/text"},
+    "version": {"$ref": "#/$defs/text"},
+    "mode": {"enum": ["local", "distributed", "remote"]},
+    "plane_item": {"type": "string", "pattern": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"},
+    "input_revision": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"},
+    "depends_on": {"$ref": "#/$defs/strings"},
+    "allowed_exports": {"$ref": "#/$defs/strings"},
+    "denied_exports": {"$ref": "#/$defs/strings"},
+    "kind": {"enum": ["development", "experiment", "documentation", "screenshots"]}
+  },
+  "if": {"required": ["mode"], "properties": {"mode": {"enum": ["distributed", "remote"]}}},
+  "then": {
+    "required": ["plane_item"],
+    "properties": {
+      "id": {"$ref": "#/$defs/networkId"},
+      "depends_on": {"type": "array", "items": {"$ref": "#/$defs/networkId"}}
     }
   }
 }

@@ -1,12 +1,45 @@
 import argparse
 import json
+import re
 import sqlite3
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
-from .core import Workflow, fingerprint, load, validate_task
+from .core import Workflow, fingerprint, load, required, validate_plan, validate_network_project
+from adapters.gitea import sha
+
+
+def validate_network_args(args, project):
+    required(vars(args), "actor")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", args.actor):
+        raise ValueError("Invalid actor")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args.request_id):
+        raise ValueError("Invalid request_id")
+    sha(args.revision)
+    if args.action in ("stop", "finish", "transfer"):
+        required(vars(args), "run")
+    if args.action == "transfer":
+        recipient = required(vars(args), "recipient")
+        if recipient == args.actor or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", recipient):
+            raise ValueError("Invalid recipient")
+    if args.action == "finish":
+        sha(required(vars(args), "checked_revision"))
+    if args.pr is not None and args.pr < 1:
+        raise ValueError("pr must be positive")
+    if args.action == "accept" and project.get("acceptance") == "confirmed_merge" and args.pr is None:
+        raise ValueError("confirmed_merge requires pr")
+    paths = ["approval", "task"]
+    if args.action in ("transfer", "finish"):
+        paths.append("result")
+    for field in paths:
+        path = required(vars(args), field)
+        candidate = PurePosixPath(path)
+        if (candidate.is_absolute() or not candidate.parts or ".." in candidate.parts
+                or not re.fullmatch(r"[\w./-]+", path)):
+            raise ValueError(f"Expected repository-relative path for {field}")
+    validate_network_project(project)
 
 
 def main():
@@ -51,26 +84,26 @@ def main():
         commands.choices[name].add_argument("--confirm", required=True)
     args = parser.parse_args()
     try:
+        workflow = Workflow(args.root)
         if args.command == "network":
             from .network import run
+            validate_network_args(args, workflow.project)
             print(json.dumps(run(args), ensure_ascii=False))
             return
-        workflow = Workflow(args.root)
         if args.command == "status":
-            with workflow.state() as state:
-                result = state
+            result = workflow.status()
         elif args.command == "validate":
-            if args.task:
-                task = load(args.task)
-                validate_task(task)
+            task = load(args.task) if args.task else None
+            workflow.validate(task)
             result = {"profile": workflow.project["profile"], "valid": True}
             if args.task:
                 result["task_digest"] = fingerprint(task)
         elif args.command == "approve":
             plan = load(args.plan)
+            validate_plan(plan)
+            required(vars(args), "actor")
             plan_path = args.plan
             if args.revision:
-                from .network import sha
                 revision = sha(args.revision)
                 plan_path = Path(args.plan).resolve().relative_to(workflow.root).as_posix()
                 snapshot = subprocess.check_output(["git", "-C", str(workflow.root), "show",
