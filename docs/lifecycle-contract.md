@@ -111,3 +111,5 @@ stateDiagram-v2
 ## CLI и MCP
 
 Существующие команды `python -m simple_pm --root ROOT ...` обслуживают локальный Workflow и прежний `network`. Читающий сервер `python -m adapters.mcp` предоставляет simple_pm_queue, simple_pm_pr и simple_pm_commit_link. Запись через MCP не подразумевается. Операции пилота запускаются отдельными модулями из назначенного репозитория.
+
+Для обработки сообщений с разными полномочиями предусмотрена [локальная служба](service.md).
