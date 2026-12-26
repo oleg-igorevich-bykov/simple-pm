@@ -8,7 +8,7 @@ from simple_pm.context import ContextRegistry
 from simple_pm.delivery import Delivery
 from simple_pm.service import Service
 from simple_pm.journal import Journal, JournalConflict, _git, _text
-from simple_pm.lifecycle import Lifecycle
+from simple_pm.lifecycle import Lifecycle, trusted_repositories
 from simple_pm.materials import Materials
 
 
@@ -152,6 +152,14 @@ class LifecycleTest(unittest.TestCase):
         reports = [e["data"] for e in self.journal.events() if e["kind"] == "qa.reported"]
         self.assertEqual([item["outcome"] for item in reports], ["failed", "failed", "passed", "passed"])
         self.assertEqual(len({item["criteria_digest"] for item in reports}), 1)
+
+    def test_local_planning_needs_no_gitea_api_token(self):
+        settings = {"SIMPLE_PM_GITEA_REPOSITORY": "demo/app", "SIMPLE_PM_GITEA_URL": "https://git.invalid"}
+        flow = Lifecycle(self.journal, self.roles, repositories=trusted_repositories(settings))
+        proposed = flow.apply("propose", "plan", version="1", points=self.points, criteria=self.criteria)
+        self.assertEqual(proposed["kind"], "plan.proposed")
+        with self.assertRaisesRegex(PermissionError, "Gitea access"):
+            flow._verify_pull({"repository": "demo/app", "number": 1})
 
     def test_accept_and_correct_before_plane_has_an_item(self):
         profiles = {actor: dict(user="user", agent=actor, token="key-" + actor, session="session-" + actor,

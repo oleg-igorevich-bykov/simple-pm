@@ -34,7 +34,7 @@ def safe_text(value):
 def trusted_repositories(settings=None):
     settings = os.environ if settings is None else settings
     name = settings.get("SIMPLE_PM_GITEA_REPOSITORY")
-    if not name:
+    if not name or not settings.get("SIMPLE_PM_GITEA_TOKEN"):
         return {}
     return {name: Gitea(settings["SIMPLE_PM_GITEA_URL"], name, settings["SIMPLE_PM_GITEA_TOKEN"])}
 
@@ -393,7 +393,9 @@ class Lifecycle:
                                                   finding=finding, evidence=evidence, verification="pending"))
 
     def _verify_pull(self, data):
-        repo = self.repositories[data["repository"]]
+        repo = self.repositories.get(data["repository"])
+        if repo is None:
+            raise PermissionError("Gitea access required to verify the PR")
         record = repo._pull_record(data["number"])
         if (record["number"] != data["number"] or record["base"]["ref"] != data["base"]
                 or record["head"]["sha"] != data["revision"]
