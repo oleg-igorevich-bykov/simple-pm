@@ -9,6 +9,10 @@ from adapters.http import JsonApi, origin, segment
 UNSET = object()
 
 
+class RunConflict(ValueError):
+    """The observed run is already owned or has advanced since it was read."""
+
+
 def sha(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
         raise ValueError("A full Git object ID is required")
@@ -45,17 +49,23 @@ class Gitea:
                 "head": sha(pr["head"]["sha"]), "merged": pr.get("merged") is True}
 
     def create_pull(self, title, head, base):
+        return self.pull(self.create_pull_number(title, head, base))
+
+    def create_pull_number(self, title, head, base):
         for ref in (head, base):
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/_-]{0,127}", ref):
                 raise ValueError("Invalid branch name")
         pr = self.api.request("POST", self.path + "/pulls", {"title": title, "head": head, "base": base})
-        return self.pull(pr["number"])
+        return pr["number"]
 
     def close_fixture_pull(self, number):
         current = self.pull(number)
         if current["merged"]:
             raise ValueError("Fixture pull request is already merged")
         self.api.request("PATCH", f"{self.path}/pulls/{number}", {"state": "closed"})
+        closed = self._pull_record(number)
+        if closed.get("state") != "closed" or closed.get("merged") is not False:
+            raise ValueError("Fixture pull request closure was not confirmed")
 
     def confirmed_merge(self, number, checked_head, allowed_merger_ids, mode):
         if mode != "confirmed_merge":
@@ -102,8 +112,19 @@ class RunRef:
     def _request_used(self, previous, request_id):
         if previous is None:
             return False
-        for commit in self._git("rev-list", "--first-parent", previous).splitlines():
-            ancestor = json.loads(self._git("show", f"{sha(commit)}:run.json"))
+        commits = self._git("rev-list", "--first-parent", sha(previous)).splitlines()
+        objects = "".join(f"{sha(commit)}:run.json\n" for commit in commits)
+        batch = self._git("cat-file", "--batch", "--buffer", input_text=objects).encode("utf-8")
+        offset = 0
+        for _ in commits:
+            newline = batch.find(b"\n", offset)
+            header = batch[offset:newline]
+            if newline == -1 or not re.fullmatch(rb"[a-f0-9]+ blob [0-9]+", header):
+                raise ValueError("Missing run.json in run history")
+            offset += len(header) + 1
+            end = offset + int(header.split()[2])
+            ancestor = json.loads(batch[offset:end])
+            offset = end + 1
             if ancestor.get("request_id") == request_id:
                 return True
         return False
@@ -136,11 +157,11 @@ class RunRef:
         if self._request_used(previous, request_id):
             raise ValueError("Request ID is already present earlier in the run history")
         if expected_ref is not UNSET and expected_ref != previous:
-            raise ValueError("The remote run has changed")
+            raise RunConflict("The remote run has changed")
         if action == "start":
             if old.get("state") not in {None, "transferred", "stopped", "returned"} or (old.get("state") == "transferred" and (
                     old["recipient"] != actor or old["revision"] != revision)):
-                raise ValueError("The task already has an executor or the handoff does not match")
+                raise RunConflict("The task already has an executor or the handoff does not match")
             state, active = "active", request_id
         elif action in {"transfer", "finish", "stop"}:
             if old.get("state") != "active" or old.get("run") != run or old.get("actor") != actor:
