@@ -24,13 +24,15 @@ def _identifiers(values):
 
 
 _PUBLIC = (
-    "GITEA_URL", "GITEA_USER", "GITEA_REPOSITORY", "GITEA_REMOTE", "GITEA_APPROVAL_REF",
+    "GITEA_URL", "GITEA_USER", "GITEA_REPOSITORY", "GITEA_REMOTE", "GITEA_APPROVAL_REF", "GITEA_AUTH",
     "PLANE_URL", "PLANE_USER", "PLANE_WORKSPACE", "PLANE_PROJECT", "PLANE_ITEM",
 )
 
 
 def _destination(settings):
     result = {}
+    if settings.get("SIMPLE_PM_GITEA_AUTH", "token") not in ("token", "basic"):
+        raise ValueError("Invalid Gitea authentication mode")
     for name in _PUBLIC:
         value = settings.get("SIMPLE_PM_" + name)
         if value is None:

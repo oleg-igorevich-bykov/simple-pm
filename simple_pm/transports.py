@@ -7,6 +7,7 @@ import re
 from uuid import UUID
 
 from adapters.gitea import Gitea, sha
+from adapters.http import JsonApi
 from adapters.plane import Plane, STATES, LABEL_VALUES
 from simple_pm.journal import _git, _text, _required, git_config
 
@@ -124,6 +125,23 @@ def check_acceptance(journal, payload, request_id):
         raise DeliveryConflict("Plane completion requires the current acceptance decision")
 
 
+def gitea_api(settings):
+    """Select exactly one REST scheme for the trusted HTTPS destination."""
+    base = settings["SIMPLE_PM_GITEA_URL"]
+    repository = settings["SIMPLE_PM_GITEA_REPOSITORY"]
+    secret = _required(settings["SIMPLE_PM_GITEA_TOKEN"])
+    mode = settings.get("SIMPLE_PM_GITEA_AUTH", "token")
+    if mode == "token":
+        return Gitea(base, repository, secret)
+    if mode != "basic":
+        raise ValueError("Invalid Gitea authentication mode")
+    user = _required(settings.get("SIMPLE_PM_GITEA_USER"))
+    if ":" in user or any(c in user + secret for c in "\r\n\0"):
+        raise ValueError("Invalid Gitea credentials")
+    encoded = b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
+    return Gitea(base, repository, "", JsonApi(base, {"Authorization": "Basic " + encoded}))
+
+
 @contextmanager
 def git_session(journal, settings):
     """Bind network Git calls to the authenticated request and one HTTPS repository."""
@@ -158,8 +176,7 @@ class Transport:
         return os.environ if self._settings is None else self._settings
 
     def _gitea(self):
-        return Gitea(self.settings["SIMPLE_PM_GITEA_URL"], self.settings["SIMPLE_PM_GITEA_REPOSITORY"],
-                     self.settings["SIMPLE_PM_GITEA_TOKEN"])
+        return gitea_api(self.settings)
 
     def _push(self, ref, revision):
         root = self.journal.root

@@ -1,5 +1,6 @@
 """Request identity and delayed credential selection."""
 
+from base64 import b64encode
 from copy import deepcopy
 from io import StringIO
 import json
@@ -8,7 +9,9 @@ import unittest
 from unittest.mock import patch
 
 from simple_pm.context import ContextRegistry, CredentialsUnavailable, validate_binding
+from simple_pm.lifecycle import trusted_repositories
 from simple_pm.service import Service
+from simple_pm.transports import Transport
 
 
 def profile(name):
@@ -28,6 +31,32 @@ class MessageContextTests(unittest.TestCase):
         self.profiles = {name: profile(name) for name in ("alice", "bob")}
         self.registry = ContextRegistry(self.profiles)
         self.context = self.registry.authenticate("request-alice", "operation1", "T1")
+
+    def test_gitea_rest_selects_one_explicit_scheme_for_checks_and_delivery(self):
+        settings = self.profiles["alice"]["settings"]
+        existing = self.context.binding("propose")
+        expected = "Basic " + b64encode(b"alice:git-alice").decode("ascii")
+        for mode, header in ((None, "token git-alice"), ("basic", expected)):
+            if mode:
+                settings["SIMPLE_PM_GITEA_AUTH"] = mode
+            for repo in (trusted_repositories(settings)["test/project"], Transport(None, settings)._gitea()):
+                self.assertEqual(repo.api.base, "https://git.invalid")
+                self.assertEqual(repo.api.headers, {"Authorization": header})
+        with self.assertRaises(CredentialsUnavailable):
+            self.registry.resolve(existing)
+        authorized = self.registry.authenticate("request-alice", "operation2", "T1").binding("propose")
+        validate_binding(authorized, "T1")
+        self.assertEqual(authorized["destination"]["SIMPLE_PM_GITEA_AUTH"], "basic")
+        self.assertNotIn(expected.split()[1], json.dumps(authorized))
+        self.assertNotIn("git-alice", json.dumps(authorized))
+
+    def test_gitea_rest_rejects_unsafe_or_unknown_auth(self):
+        for changes in ({"AUTH": "auto"}, {"AUTH": "basic", "URL": "http://git.invalid"},
+                        {"AUTH": "basic", "USER": "a:b"}, {"AUTH": "basic", "USER": ""}):
+            settings = dict(self.profiles["alice"]["settings"])
+            settings.update({"SIMPLE_PM_GITEA_" + k: v for k, v in changes.items()})
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                trusted_repositories(settings)
 
     def test_interleaved_profiles_and_restart(self):
         binding = self.context.binding("propose")

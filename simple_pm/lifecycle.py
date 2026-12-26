@@ -7,13 +7,13 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
-from adapters.gitea import Gitea, sha
+from adapters.gitea import sha
 from .core import fingerprint
 from .context import registry_from_environment
 from .delivery import Delivery
 from .journal import Journal, JournalConflict, JournalUnavailable, _git, _required, _text
 from .materials import Materials
-from .transports import git_session, validate
+from .transports import git_session, gitea_api, validate
 from .transactions import commit_point
 from .worktrees import check_run, _exclusive
 
@@ -36,7 +36,7 @@ def trusted_repositories(settings=None):
     name = settings.get("SIMPLE_PM_GITEA_REPOSITORY")
     if not name or not settings.get("SIMPLE_PM_GITEA_TOKEN"):
         return {}
-    return {name: Gitea(settings["SIMPLE_PM_GITEA_URL"], name, settings["SIMPLE_PM_GITEA_TOKEN"])}
+    return {name: gitea_api(settings)}
 
 
 def _id(value):
