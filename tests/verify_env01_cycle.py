@@ -222,8 +222,52 @@ def deliver(journal, settings, gitea, plane, summary):
     card = plane.api.request("GET", plane.root + f"work-items/{item}/")
     states = {entry["id"]: entry["name"] for entry in plane.list("states")}
     require(states[card["state"]] == "Done", "Unexpected final state")
+    links = [r for r in queue._requests().values() if r["operation"] == "plane.instruction"]
+    require(len(links) == 1 and links[0]["status"] == "confirmed"
+            and links[0]["result"]["item"] == item, "Missing instruction publication")
     require(gitea.pull(summary["number"])["merged"] is False, "Fixture pull request was merged")
     require(_text(journal.root, "ls-remote", "--refs", "origin", "refs/heads/main").split()[0] == summary["base"],
             "main changed")
     return dict(summary, item=item, states=[r["state"] for r in confirmed],
                 journal_revision=journal.head(), pending=0)
+
+
+def recover_instruction(root, gitea, plane, expected_item):
+    """Replay the missing instruction only on an otherwise drained S7/S8 cycle."""
+    root = Path(root).resolve()
+    origin = _text(root, "remote", "get-url", "origin")
+    require(origin in (f"{gitea.base}/{gitea.repo}", f"{gitea.base}/{gitea.repo}.git")
+            and _text(root, "remote", "get-url", "--push", "--all", "origin") == origin,
+            "Unexpected clone destination")
+    require(_text(root, "branch", "--show-current") == BRANCH and not _text(root, "status", "--porcelain"),
+            "Expected a clean synthetic branch")
+    journal = Journal(root, TASK, "origin")
+    require(journal.head() and journal.published(), "Journal must already be synchronized")
+    settings = fixture_settings(origin, gitea, plane)
+    queue = Delivery(journal, Transport(journal, settings))
+    requests = queue._requests()
+    require(not queue.pending(), "Expected a drained fixture")
+    projected = [r for r in requests.values() if r["operation"] == "plane.sync"]
+    projection = plane.api.base.rstrip("/") + plane.root
+    require(projected and all(r["result"]["item"] == expected_item and r["result"]["projection"] == projection
+                              for r in projected), "Unexpected destination or managed card")
+    events = journal.events()
+    require(all(intent["request_id"] in requests for event in events
+                for intent in event["data"].get("delivery_intents", [])), "Unexpected unfinished work")
+    document = next(e["data"] for e in reversed(events) if e["kind"] == "instruction.published")
+    url = gitea.commit_link(document["materials_sha"], document["materials_path"])
+    target = plane.root + f"work-items/{expected_item}/"
+    before = plane.api.request("GET", target)
+    with patch("simple_pm.transports.Plane", return_value=plane):
+        results = queue.process()
+        require(all(r["operation"] == "plane.instruction" for r in results) and len(results) <= 1,
+                "Unexpected operation during fixture recovery")
+        require(not queue.pending() and not Delivery(journal, queue.transport).process(), "Unexpected retry")
+    links = [r for r in queue._requests().values() if r["operation"] == "plane.instruction"]
+    require(len(links) == 1 and links[0]["result"]["url"] == url
+            and links[0]["result"]["item"] == expected_item, "Instruction destination differs")
+    after = plane.api.request("GET", target)
+    require(before["state"] == after["state"] and before.get("labels") == after.get("labels")
+            and (after["description_html"] or "").count(url) == 1, "Unexpected projection after recovery")
+    require(journal.published(), "Journal confirmation not synchronized")
+    return dict(instruction_links=1, pending=0, state_preserved=True, journal_revision=journal.head())

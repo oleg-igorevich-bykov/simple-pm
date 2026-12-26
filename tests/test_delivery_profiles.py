@@ -81,6 +81,13 @@ class ProfileDeliveryTests(unittest.TestCase):
         self.events = []
         self.journal = Mock(task_id="T", remote=None)
         self.journal.events.side_effect = lambda: list(self.events)
+        self.journal.head.return_value = "a" * 40
+
+        def snapshot(head):
+            self.assertEqual(head, self.journal.head.return_value)
+            return list(self.events)
+
+        self.journal._events.side_effect = snapshot
         self.journal.append.side_effect = self.append
         self.queue = Delivery(self.journal, resolver=self.registry.resolve)
 

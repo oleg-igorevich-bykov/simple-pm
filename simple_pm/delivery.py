@@ -16,14 +16,14 @@ import hmac
 from adapters.http import ApiError
 from simple_pm.context import validate_binding
 from simple_pm.journal import Journal, JournalConflict, JournalUnavailable, _git, _text
-from simple_pm.transports import Transport, check_acceptance, validate, git_session
+from simple_pm.transports import Transport, check_acceptance, validate, git_session, instruction_intent
 
 
 DEFAULT_TIMEOUT = 300
 
 
 def message(request, now):
-    service = "Plane" if request["operation"] == "plane.sync" else "Gitea"
+    service = "Plane" if request["operation"].startswith("plane.") else "Gitea"
     prefix = f"{request['request_id']} · {service}."
     if request["status"] == "confirmed":
         return f"{prefix} Доставка подтверждена."
@@ -113,7 +113,8 @@ class Delivery:
             data = event["data"]
             if kind == "delivery.rebuild":
                 for entry in requests.values():
-                    if (entry["operation"] == "plane.sync" and entry["payload"]["item"] is None
+                    if ((entry["operation"] == "plane.instruction" or (entry["operation"] == "plane.sync"
+                            and entry["payload"]["item"] is None))
                             and entry.get("result", {}).get("projection") == data["projection"]):
                         entry.update(status="pending", next_at=0, attempts=0, access_denied=False)
                 continue
@@ -141,6 +142,19 @@ class Delivery:
 
     def _record(self, action, key, **fields):
         return self.journal.append("delivery." + action, self.worker, dict(request_id=key, **fields))
+
+    def restore_instruction(self, requests=None):
+        """Recover both pre-link journals and a crash immediately after task closure."""
+        events = self.journal.events()
+        intent = instruction_intent(self.journal, events)
+        if not intent:
+            return False
+        if requests is None:
+            requests = self._requests()
+        if intent["request_id"] in requests or set(intent["depends_on"]) - requests.keys():
+            return False
+        self.enqueue(**intent)
+        return True
 
     def rebuild_plane(self, missing_item):
         """Trusted operator explicitly confirms loss of the former managed projection."""
@@ -172,7 +186,7 @@ class Delivery:
         if binding is None or self.resolver is None:
             raise PermissionError("No credentials bound to this request")
         settings = self.resolver(binding)
-        needed = "SIMPLE_PM_PLANE_TOKEN" if request["operation"] == "plane.sync" else "SIMPLE_PM_GITEA_TOKEN"
+        needed = "SIMPLE_PM_PLANE_TOKEN" if request["operation"].startswith("plane.") else "SIMPLE_PM_GITEA_TOKEN"
         if not settings.get(needed):
             raise PermissionError("Service credentials unavailable")
         return settings
@@ -204,7 +218,7 @@ class Delivery:
             try:
                 self.journal.sync()
             except JournalUnavailable:
-                if operation != "plane.sync":
+                if not operation.startswith("plane."):
                     raise
         if isinstance(self.transport, Transport):
             return self.transport.send(operation, payload, request_id=key)
@@ -292,6 +306,8 @@ class Delivery:
                    for intent in event["data"].get("delivery_intents", [])):
                 from simple_pm.lifecycle import restore_deliveries
                 restore_deliveries(self.journal, resolver=self.resolver)
+                requests = self._requests()
+            if self.restore_instruction(requests):
                 requests = self._requests()
             results = []
             for key, request in requests.items():

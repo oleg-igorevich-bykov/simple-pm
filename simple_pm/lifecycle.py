@@ -283,6 +283,8 @@ class Lifecycle:
             event_sha = revisions[len(self.events)]
         for intent in intents:
             self._enqueue(event, intent, event_sha)
+        if kind == "task.completed" and body.get("instruction_sha"):
+            Delivery(self.journal).restore_instruction()
         return event
 
     def _notification(self, kind, body):
@@ -570,7 +572,10 @@ class Lifecycle:
 def restore_deliveries(journal, resolver=None):
     """A worker can reconstruct requests before the next incoming message."""
     flow = Lifecycle(journal, {})
-    flow._snapshot()
+    # Recovery only needs immutable intents at a pinned revision. Historical
+    # plan events can use older schemas the current lifecycle cannot project.
+    flow.head = journal.head()
+    flow.events = journal._events(flow.head)
     return flow._restore_deliveries()
 
 

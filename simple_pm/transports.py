@@ -1,6 +1,7 @@
 """Allowlisted delivery operations. Credentials belong to the worker environment."""
 from base64 import b64encode
 from contextlib import contextmanager
+from hashlib import sha256
 import os
 import re
 from uuid import UUID
@@ -19,6 +20,7 @@ def validate(operation, payload):
         "git.push": {"ref", "revision"},
         "gitea.pr": {"head", "base", "revision", "title"},
         "plane.sync": {"item", "state", "expected_state"},
+        "plane.instruction": {"revision", "materials_path", "acceptance_id", "publication_id", "completion_id"},
     }
     if operation not in fields or not isinstance(payload, dict) or not fields[operation] <= payload.keys():
         raise ValueError("Missing or unsupported delivery operation fields")
@@ -60,6 +62,49 @@ def validate(operation, payload):
                 r"(?i)authorization|bearer\s|(?:password|token|api[_-]?key|secret)\s*[:=]|"
                 r"-----BEGIN|://[^/\s]*@|gh[pousr]_[\w-]{20,}", value):
             raise ValueError("Sensitive delivery content")
+
+
+def instruction_intent(journal, events):
+    """Recover a link from the publication referenced by the closing decision."""
+    def latest(*kinds):
+        return next((e for e in reversed(events) if e["kind"] in kinds), None)
+
+    closed = latest("task.completed", "plan.proposed", "replanning.activated")
+    if not closed or closed["kind"] != "task.completed" or not closed["data"].get("instruction_sha"):
+        return None
+    accepted = latest("acceptance.decided")
+    if (not accepted or accepted["event_id"] != closed["data"]["acceptance"]
+            or accepted["data"].get("decision") != "accepted" or not accepted["data"].get("plane_request")):
+        return None
+    published = latest("instruction.published", "instruction.invalidated")
+    if (not published or published["kind"] != "instruction.published"
+            or events.index(published) >= events.index(closed)):
+        return None
+    data = published["data"]
+    version = closed["data"]["version"]
+    review = next((e for e in events if e["event_id"] == data.get("review_id")), None)
+    if (not review or review["kind"] != "instruction.reviewed" or review["data"]["version"] != version
+            or review["data"]["draft_id"] != data["draft_id"] or review["data"]["sha256"] != data["sha256"]
+            or review["data"]["no_secrets"] is not True or review["actor"] == published["actor"]
+            or events.index(review) >= events.index(published)):
+        raise DeliveryConflict("Instruction review does not match the published content")
+    revision = sha(data["materials_sha"])
+    path = f"tasks/{journal.task_id}/instructions/{version}/{data['sha256']}.md"
+    if (data["version"] != version or accepted["data"]["version"] != version
+            or revision != closed["data"]["instruction_sha"] or data["materials_path"] != path
+            or not re.fullmatch("[a-f0-9]{64}", data["sha256"])):
+        raise DeliveryConflict("Published instructions differ from closing evidence")
+    binding = closed["data"].get("binding") or accepted["data"].get("binding")
+    acceptance_id = accepted["data"]["plane_request"]
+    after = [acceptance_id]
+    for intent in closed["data"].get("delivery_intents", []):
+        if (intent["operation"] == "git.push" and intent["payload"]["ref"] == "refs/heads/task"
+                and intent["payload"]["revision"] == closed["data"]["materials_sha"]):
+            after.append(intent["request_id"])
+    payload = dict(revision=revision, materials_path=path, acceptance_id=acceptance_id,
+                   publication_id=published["event_id"], completion_id=closed["event_id"])
+    return dict(operation="plane.instruction", payload=payload, depends_on=after,
+                request_id="instruction-" + closed["event_id"], actor=closed["actor"], binding=binding)
 
 
 def check_acceptance(journal, payload, request_id):
@@ -273,8 +318,53 @@ class Transport:
             result["projection"] = projection
         return result
 
+    def _instruction(self, payload, request_id):
+        from simple_pm.delivery import Delivery
+        from simple_pm.materials import Materials
+
+        events = self.journal.events()
+        intent = instruction_intent(self.journal, events)
+        if not intent or intent["payload"] != payload or intent["request_id"] != request_id:
+            raise DeliveryConflict("Instructions differ from the current decision")
+        requests = Delivery(self.journal)._requests()
+        entry = requests[request_id]
+        if (entry["depends_on"] != intent["depends_on"] or entry.get("binding") != intent["binding"]
+                or any(requests[key]["status"] != "confirmed" for key in intent["depends_on"])):
+            raise DeliveryConflict("Expected confirmed materials and acceptance before publication")
+        decision = requests[payload["acceptance_id"]]
+        check_acceptance(self.journal, decision["payload"], decision["request_id"])
+        result = decision["result"]
+        if result["state"] != "Done" or decision["payload"]["state"] != "Done":
+            raise DeliveryConflict("Expected a confirmed Done projection")
+        plane = Plane(self.settings["SIMPLE_PM_PLANE_URL"], self.settings["SIMPLE_PM_PLANE_WORKSPACE"],
+                      self.settings["SIMPLE_PM_PLANE_PROJECT"], self.settings["SIMPLE_PM_PLANE_TOKEN"])
+        projection = self.settings["SIMPLE_PM_PLANE_URL"].rstrip("/") + plane.root
+        if result.get("projection", projection) != projection:
+            raise DeliveryConflict("Plane projection destination changed")
+        item = result["item"]
+        publication = next(event for event in events if event["event_id"] == payload["publication_id"])
+        document = publication["data"]
+        digest = document["sha256"]
+        relative = f"instructions/{document['version']}/{digest}.md"
+        materials = Materials(self.journal.root, self.journal.task_id, self.journal.remote)
+        if sha256(materials.read(payload["revision"], relative)).hexdigest() != digest:
+            raise DeliveryConflict("Published content differs from its digest")
+        if len(intent["depends_on"]) > 1:
+            confirmed = requests[intent["depends_on"][-1]]["result"]
+            if (confirmed["ref"] != materials.ref or _git(self.journal.root, "merge-base", "--is-ancestor",
+                    payload["revision"], confirmed["revision"], allowed=(0, 1)).returncode):
+                raise DeliveryConflict("Publication is outside confirmed task history")
+        states = [s["id"] for s in plane.list("states") if s["name"] == "Done"]
+        if len(states) != 1:
+            raise DeliveryConflict("Expected exactly one Done state")
+        gitea = Gitea(self.settings["SIMPLE_PM_GITEA_URL"], self.settings["SIMPLE_PM_GITEA_REPOSITORY"], "")
+        linked = plane.links(item, gitea, payload["revision"], payload["materials_path"], expected_state=states[0])
+        return dict(item=item, projection=projection, url=linked["url"])
+
     def send(self, operation, payload, request_id=None):
         validate(operation, payload)
+        if operation == "plane.instruction":
+            return self._instruction(payload, request_id)
         if operation == "plane.sync":
             return self._plane(**payload, request_id=request_id)
         action = {"git.push": self._push, "gitea.pr": self._pr}
