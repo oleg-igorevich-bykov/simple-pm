@@ -1,5 +1,6 @@
 import json
 from tempfile import TemporaryDirectory
+from contextlib import nullcontext
 from simple_pm.service import Service
 import unittest
 from unittest.mock import Mock, patch
@@ -88,6 +89,8 @@ class ProfileDeliveryTests(unittest.TestCase):
             return list(self.events)
 
         self.journal._events.side_effect = snapshot
+        self.journal.snapshot.side_effect = lambda: (self.journal.head(), list(self.events))
+        self.journal.writing.side_effect = nullcontext
         self.journal.append.side_effect = self.append
         self.queue = Delivery(self.journal, resolver=self.registry.resolve)
 

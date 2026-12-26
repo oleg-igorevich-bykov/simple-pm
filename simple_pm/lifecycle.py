@@ -11,7 +11,7 @@ from adapters.gitea import Gitea, sha
 from .core import fingerprint
 from .context import registry_from_environment
 from .delivery import Delivery
-from .journal import Journal, JournalUnavailable, _git, _required, _text
+from .journal import Journal, JournalConflict, JournalUnavailable, _git, _required, _text
 from .materials import Materials
 from .transports import git_session, validate
 from .transactions import commit_point
@@ -120,8 +120,7 @@ class Lifecycle:
                      if event["kind"] == kind and all(event["data"].get(k) == v for k, v in match.items())), None)
 
     def _snapshot(self):
-        self.head = self.journal.head()
-        self.events = self.journal.events()
+        self.head, self.events = self.journal.snapshot()
         self.plans, self.approved, self.completed, self.blocked = {}, {}, {}, {}
         self.active = None
         for event in self.events:
@@ -211,7 +210,7 @@ class Lifecycle:
         return dict(task_id=self.journal.task_id, version=self.active, completed=self.completed,
                     remaining=remaining, blocked=self.blocked, next_point=next(iter(available), None),
                     decision=self._last("acceptance.decided", version=self.active),
-                    closed=bool(self._last("task.completed")), pending=Delivery(self.journal).pending())
+                    closed=bool(self._last("task.completed")), pending=Delivery(self.journal).pending(events=self.events))
 
     def _restore_deliveries(self):
         """Finish interrupted enqueue operations from the original, immutable intent."""
@@ -240,6 +239,18 @@ class Lifecycle:
                      self.journal.remote, payload["ref"])
         Delivery(self.journal).enqueue(intent["operation"], payload, intent["request_id"],
                                        intent["depends_on"], event["actor"], binding=binding)
+
+    def _delivery_head(self):
+        """Allow only queue progress on top of the exact validated decision history."""
+        latest = self.journal.head()
+        if latest == self.head:
+            return latest
+        if (not latest or (self.head and not self.journal._ancestor(self.head, latest))
+                or any(event["kind"] not in {"delivery.requested", "delivery.attempted", "delivery.confirmed",
+                                              "delivery.failed", "delivery.resumed", "delivery.rebuild"}
+                       for event in self.journal._events(latest)[len(self.events):])):
+            raise JournalConflict("Task decisions changed after validation")
+        return latest
 
     def _save(self, kind, data, *, shared=False):
         body = dict(data, version=self.version, criteria_digest=self.digest)
@@ -275,17 +286,17 @@ class Lifecycle:
                 payload = {**payload, "journal_revision": self.head}
             validate(intent["operation"], payload)
         writer = self.journal.claim if shared else self.journal.append
-        event = writer(kind, self.actor, body, event_id=self.event_id, expected=self.head)
-        event_sha = self.journal.head()
-        if intents and kind == "acceptance.decided" and self.publish_plane:
-            # A concurrent writer may have appended another event since the claim.
-            revisions = _text(self.journal.root, "rev-list", "--reverse", event_sha).splitlines()
-            event_sha = revisions[len(self.events)]
-        for intent in intents:
-            self._enqueue(event, intent, event_sha)
-        if kind == "task.completed" and body.get("instruction_sha"):
-            Delivery(self.journal).restore_instruction()
-        return event
+        with self.journal.writing():
+            expected = self._delivery_head()
+            if expected != self.head and shared and self.journal.remote:
+                self.journal.sync()
+            event = writer(kind, self.actor, body, event_id=self.event_id, expected=expected)
+            event_sha = self.journal.head()
+            for intent in intents:
+                self._enqueue(event, intent, event_sha)
+            if kind == "task.completed" and body.get("instruction_sha"):
+                Delivery(self.journal).restore_instruction()
+            return event
 
     def _notification(self, kind, body):
         previous = self._last("delivery.requested", operation="plane.sync")
@@ -368,11 +379,11 @@ class Lifecycle:
                                       evidence=evidence), ensure_ascii=False, allow_nan=False))
             previous = self._last("point.commit.requested", operation_id=self.operation_id)
             common = Path(_text(self.journal.root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-            with _exclusive(common):
-                if self.journal.head() != self.head:
-                    raise ValueError("Journal changed before point commit")
+            # Acquire worktree before journal. The reverse order is forbidden.
+            with _exclusive(common), self.journal.writing():
+                expected = self._delivery_head()
                 revision = commit_point(self.journal, dict(claim, files=files), self.operation_id,
-                                        self.operation_digest, previous, self.head, self.binding)
+                                        self.operation_digest, previous, expected, self.binding)
                 self._snapshot()
         if code:
             _git(self.journal.root, "check-ref-format", f"refs/heads/{_required(branch)}")
@@ -576,8 +587,7 @@ def restore_deliveries(journal, resolver=None):
     flow = Lifecycle(journal, {})
     # Recovery only needs immutable intents at a pinned revision. Historical
     # plan events can use older schemas the current lifecycle cannot project.
-    flow.head = journal.head()
-    flow.events = journal._events(flow.head)
+    flow.head, flow.events = journal.snapshot()
     return flow._restore_deliveries()
 
 

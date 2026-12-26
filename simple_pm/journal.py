@@ -3,6 +3,9 @@ import json
 import os
 import re
 import subprocess
+import sqlite3
+from contextlib import closing
+from threading import local
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -76,15 +79,57 @@ def _required(value):
     return value
 
 
+_writing = local()
+
+
 class Journal:
     def __init__(self, root, task_id, remote=None):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", _required(task_id)):
             raise ValueError("Invalid task ID")
         self.root = Path(root)
         self.task_id = task_id
+        self._common_dir = None
         self.ref = f"refs/simple-pm/journal/{task_id}"
         self.remote_ref = f"refs/heads/simple-pm/journal/{task_id}"
         self.remote = None if remote is None else _required(os.fspath(remote))
+
+    def common_dir(self):
+        if self._common_dir is None:
+            common = _text(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            self._common_dir = Path(common).resolve(strict=True)
+        return self._common_dir
+
+    @contextmanager
+    def writing(self):
+        """Serialize updates in this clone, including linked worktrees and other processes.
+
+        The delivery pass uses its own independent lock. No network adapter for
+        Plane runs under the writer lock. A nested call for the same task shares
+        the transaction even if it comes from a different Journal instance.
+        """
+        lock = self.common_dir() / f"simple-pm-writer-{self.task_id}.sqlite3"
+        owner = (os.getpid(), lock)
+        active = getattr(_writing, "active", None)
+        if active is None:
+            active = _writing.active = set()
+        if owner in active:
+            yield
+            return
+        try:
+            with closing(sqlite3.connect(lock, timeout=120)) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                active.add(owner)
+                try:
+                    yield
+                finally:
+                    active.remove(owner)
+        except sqlite3.OperationalError as error:
+            raise JournalUnavailable("Task journal writer lock unavailable") from error
+
+    def snapshot(self):
+        """Read one immutable revision. A concurrent append cannot change this traversal."""
+        head = self.head()
+        return head, self._events(head)
 
     def head(self):
         result = _git(self.root, "rev-parse", "--verify", "--quiet", self.ref, allowed=(0, 1))
@@ -139,6 +184,10 @@ class Journal:
         return self._record(kind, actor, data, event_id, expected, publish=bool(self.remote))
 
     def _record(self, kind, actor, data, event_id, expected, publish):
+        with self.writing():
+            return self._record_locked(kind, actor, data, event_id, expected, publish)
+
+    def _record_locked(self, kind, actor, data, event_id, expected, publish):
         if not isinstance(data, dict):
             raise ValueError("Expected event data mapping")
         event = dict(task_id=self.task_id, kind=_required(kind), actor=_required(actor),
@@ -186,10 +235,23 @@ class Journal:
 
     def sync(self, publish=True):
         """Fast-forward one side. A divergent history requires explicit resolution."""
-        local = self.head()
         if self.remote is None:
-            return local
-        remote = self._remote_head()
+            return self.head()
+        if not publish:
+            # An up-to-date read never waits behind a publisher's network I/O.
+            remote = self._remote_head()
+            local = self.head()
+            if not remote or remote == local:
+                return local
+            with self.writing():
+                if self.head() != local:
+                    remote = self._remote_head()
+                return self._sync_locked(False, remote)
+        with self.writing():
+            return self._sync_locked(True, self._remote_head())
+
+    def _sync_locked(self, publish, remote):
+        local = self.head()
         if remote == local:
             return local
         if remote:

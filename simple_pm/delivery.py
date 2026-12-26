@@ -60,6 +60,7 @@ class Delivery:
         self.journal = journal
         self.resolver = resolver
         self.stopping = stopping
+        self._worker_view = None
         self._salt = token_bytes(32)
         self._denied = {}
         self._published_head = None
@@ -77,6 +78,10 @@ class Delivery:
         _git(self.journal.root, "update-ref", ref, revision)
 
     def enqueue(self, operation, payload, request_id, depends_on=(), actor="worker", binding=None):
+        with self.journal.writing():
+            return self._enqueue_locked(operation, payload, request_id, depends_on, actor, binding)
+
+    def _enqueue_locked(self, operation, payload, request_id, depends_on, actor, binding):
         validate(operation, payload)
         if operation == "plane.sync" and payload["state"] == "Done":
             check_acceptance(self.journal, payload, request_id)
@@ -84,8 +89,8 @@ class Delivery:
             raise ValueError("Invalid delivery request ID")
         if not isinstance(depends_on, (list, tuple)):
             raise ValueError("Expected a sequence of request IDs")
-        head = self.journal.head()
-        requests = self._requests()
+        head, events = self.journal.snapshot()
+        requests = self._requests(events)
         if request_id in depends_on or set(depends_on) - requests.keys():
             raise ValueError("Unknown or cyclic delivery dependency")
         body = dict(request_id=request_id, operation=operation, payload=payload, depends_on=list(depends_on))
@@ -102,12 +107,13 @@ class Delivery:
             if binding is None or not _git(self.journal.root, "cat-file", "-e", payload["revision"] + "^{commit}", allowed=(0, 1, 128)).returncode:
                 self._pin(payload["revision"])
         body["checksum"] = _digest(body)
+        self._worker_view = None
         return self.journal.append("delivery.requested", actor, body,
                                    event_id=f"delivery-{request_id}", expected=head)["data"]
 
-    def _requests(self):
+    def _requests(self, events=None):
         requests = {}
-        for event in self.journal.events():
+        for event in self.journal.events() if events is None else events:
             kind = event["kind"]
             if not kind.startswith("delivery."):
                 continue
@@ -134,19 +140,21 @@ class Delivery:
                 requests[key].update(data)
         return requests
 
-    def pending(self):
-        requests = self._requests().values()
+    def pending(self, events=None):
+        requests = self._requests(events).values()
         for request in requests:
             if request["status"] == "retry" and self.clock() - request["since"] >= self.timeout:
                 request["status"] = "local"
         return [r for r in requests if r["status"] != "confirmed"]
 
     def _record(self, action, key, **fields):
+        self._worker_view = None
         return self.journal.append("delivery." + action, self.worker, dict(request_id=key, **fields))
 
-    def restore_instruction(self, requests=None):
+    def restore_instruction(self, requests=None, events=None):
         """Recover both pre-link journals and a crash immediately after task closure."""
-        events = self.journal.events()
+        if events is None:
+            events = self.journal.events()
         intent = instruction_intent(self.journal, events)
         if not intent:
             return False
@@ -258,7 +266,7 @@ class Delivery:
         self._record("confirmed", key, result=result, status="confirmed", next_at=None)
 
     def _has_bindings(self):
-        return any("binding" in r for r in self._requests().values())
+        return any("binding" in r for r in self._requests(self._worker_events()).values())
 
     def _publish_confirmations(self, requests):
         """Publish a confirmed tail under its recorded authority, including after restart."""
@@ -267,7 +275,7 @@ class Delivery:
         head = self.journal.head()
         if not head or self._published_head == head:
             return
-        events = self.journal.events()
+        events = self._worker_events()
         if not events or events[-1]["kind"] != "delivery.confirmed":
             return
         request = requests.get(events[-1]["data"]["request_id"])
@@ -275,7 +283,9 @@ class Delivery:
             return
         try:
             settings = self._resolve(request)
-            with git_session(self.journal, settings):
+            with git_session(self.journal, settings), self.journal.writing():
+                if self.journal.head() != head:
+                    return
                 self.journal.sync()
             self._published_head = head
             self._publish_attempts = 0
@@ -286,6 +296,13 @@ class Delivery:
             if isinstance(error, JournalConflict):
                 raise
             self._publish_after = self.clock() + self.timeout
+
+    def _worker_events(self):
+        """Reuse the last immutable snapshot only as long as the task ref has not changed."""
+        head = self.journal.head()
+        if self._worker_view is None or self._worker_view[0] != head:
+            self._worker_view = head, self.journal._events(head)
+        return self._worker_view[1]
 
     def process(self):
         common = Path(_text(self.journal.root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
@@ -302,13 +319,15 @@ class Delivery:
                     self.journal.sync()
                 except JournalUnavailable:
                     pass
-            requests = self._requests()
-            if any(intent["request_id"] not in requests for event in self.journal.events()
+            events = self._worker_events()
+            requests = self._requests(events)
+            if any(intent["request_id"] not in requests for event in events
                    for intent in event["data"].get("delivery_intents", [])):
                 from simple_pm.lifecycle import restore_deliveries
                 restore_deliveries(self.journal, resolver=self.resolver)
-                requests = self._requests()
-            if self.restore_instruction(requests):
+                events = self.journal.events()
+                requests = self._requests(events)
+            if self.restore_instruction(requests, events):
                 requests = self._requests()
             results = []
             for key, request in requests.items():
