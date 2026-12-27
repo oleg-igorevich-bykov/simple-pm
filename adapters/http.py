@@ -6,8 +6,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 class ApiError(ValueError):
-    def __init__(self, status):
+    def __init__(self, status, retry_after=None):
         self.status = status
+        self.retry_after = retry_after
         super().__init__(f"Service returned HTTP {status}")
 
 
@@ -47,4 +48,4 @@ class JsonApi:
                 data = response.read()
             return json.loads(data) if data else None
         except HTTPError as error:
-            raise ApiError(error.code) from None
+            raise ApiError(error.code, (error.headers or {}).get("Retry-After")) from None

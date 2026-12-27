@@ -8,6 +8,7 @@ import yaml
 
 from adapters.gitea import Gitea, RunRef
 from adapters.plane import Plane
+from adapters.plane import _Anchors
 from .core import Workflow, fingerprint, validate_task, strings
 
 
@@ -64,13 +65,14 @@ def execute(workflow, refs, plane, gitea, args):
     if args.action == "publish":
         if revision != pinned or state not in {"Draft / Planning", "Needs Clarification", "Approved / Ready"}:
             raise ValueError("Publish requires an approved SHA and an item in planning or ready")
-        if old.get("state") in {"active", "transferred", "review"}:
-            raise ValueError("Cannot publish over a live task")
-        plane.links(issue, gitea, pinned, approval["plan"])
-        plane.links(issue, gitea, tip, args.approval)
+        if old.get("state") in {"active", "transferred", "review", "accepted"}:
+            raise ValueError("Cannot republish a live or accepted task; use a new ID")
+        plane.links(issue, gitea, pinned, approval["plan"], item["state"])
+        plane.links(issue, gitea, tip, args.approval, item["state"])
         if refs.read(task["id"])[0] != previous or plane.api.request("GET", path)["state"] != item["state"]:
             raise ValueError("Task changed during publication")
-        plane.sync(issue, "Approved / Ready", environment=mode, client=getattr(args, "client", None))
+        plane.sync(issue, "Approved / Ready", environment=mode, client=getattr(args, "client", None),
+                   expected_state=item["state"], reason="", role="", verification="")
         return {"plan": args.approval, "version": task["version"], "revision": pinned}
     refs._git("fetch", "--no-tags", refs.remote, revision)
     refs._git("cat-file", "-e", revision + "^{commit}")
@@ -128,6 +130,15 @@ def execute(workflow, refs, plane, gitea, args):
             raise ValueError("Transfer must name its result and next step")
         workflow.check_exports(task, handoff.get("exports", []))
         metadata["result"] = args.result
+    if action == "stop":
+        if getattr(args, "result", None):
+            reason = document(refs, revision, args.result)
+            if not isinstance(reason.get("reason"), str) or not reason["reason"].strip():
+                raise ValueError("A stop document must explain the reason")
+            workflow.check_exports(task, reason.get("exports", []))
+            metadata["result"] = args.result
+        else:
+            metadata["reason"] = "Executor stopped without specifying a reason"
     if action == "finish":
         result = document(refs, revision, args.result)
         reviewer = result["reviewer"]
@@ -147,6 +158,8 @@ def execute(workflow, refs, plane, gitea, args):
     if action in {"accept", "return"}:
         acceptance = workflow.project.get("acceptance", "manual_plane")
         if action == "accept" and acceptance == "confirmed_merge":
+            if prior.get("pr") is not None and prior["pr"] != args.pr:
+                raise ValueError("Acceptance must use the reviewed PR")
             if state not in {"Acceptance Review", "Done"}:
                 raise ValueError("Plane task must await acceptance")
             checked = old.get("metadata", {}).get("checked_revision") if not replay else old["metadata"]["checked_revision"]
@@ -161,6 +174,9 @@ def execute(workflow, refs, plane, gitea, args):
             _, dependency_run = refs.read(dependency)
             if dependency_run.get("state") != "accepted":
                 raise ValueError(f"Unresolved dependency {dependency}")
+            if (dependency in plan["task_digests"]
+                    and dependency_run.get("metadata", {}).get("task_digest") != plan["task_digests"][dependency]):
+                raise ValueError(f"Dependency {dependency} changed after acceptance")
     destination = {"start": "In Progress", "transfer": "In Progress", "finish": "Acceptance Review",
                    "stop": "Needs Clarification", "accept": "Done", "return": "In Progress"}[action]
     target = next((key for key, row in states.items() if row["name"] == destination), None)
@@ -174,21 +190,22 @@ def execute(workflow, refs, plane, gitea, args):
     journal_revision, latest_record = refs.read(task["id"])
     if latest_record != record:
         raise ValueError("Remote workflow advanced; reconcile the latest request")
-    materials_path = args.result if action in {"finish", "transfer"} else args.task if action == "start" else None
+    materials_path = metadata.get("result") if action in {"finish", "transfer", "stop"} else (
+        args.task if action == "start" else None)
     link_revision = metadata.get("checked_revision") if metadata.get("pr") else (
-        revision if action in {"finish", "transfer"} else pinned)
+        revision if action in {"finish", "transfer", "stop"} else pinned)
     latest = plane.api.request("GET", path)
     if latest["state"] != item["state"]:
         raise ValueError("Plane changed during operation; reconcile before retrying")
     if replay and action == "finish" and state == "In Progress":
-        if gitea and gitea.commit_link(journal_revision, "run.json") in (latest.get("description_html") or ""):
+        if gitea and gitea.commit_link(journal_revision, "run.json") in _Anchors(latest.get("description_html")).hrefs:
             raise ValueError("Already synchronized result was returned by the owner")
     if replay and action == "start" and state == "Approved / Ready":
-        if gitea and gitea.commit_link(journal_revision, "run.json") in (latest.get("description_html") or ""):
+        if gitea and gitea.commit_link(journal_revision, "run.json") in _Anchors(latest.get("description_html")).hrefs:
             raise ValueError("Earlier start was superseded by a Plane decision")
     if action == "finish" and metadata.get("pr"):
-        plane.links(issue, gitea, revision, materials_path)
-    plane.sync(issue, destination, gitea=gitea, revision=link_revision,
+        plane.links(issue, gitea, revision, materials_path, item["state"])
+    plane.sync(issue, destination, gitea=gitea, revision=link_revision, expected_state=item["state"],
                materials_path=None if metadata.get("pr") else materials_path, pr_number=metadata.get("pr"),
                environment=mode, verification=metadata.get("verification", "" if action == "start" else None),
                allow_completed=action == "accept", role=role,

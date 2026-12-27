@@ -5,6 +5,8 @@ description: Проверяет точную ревизию и оформляе�
 
 # independent-qa
 
+**Пилот Simple PM.** Если задание ведётся через новый журнал, следуйте `docs/pilot.md` и `docs/pilot-lifecycle.md` из исходного клона Simple PM. Сверьте SHA и версию критериев. В lifecycle report укажите результат каждого критерия. Не заменяйте blocked на unreachable. Дефект требует воспроизведения, а недостижимость — описания попыток и решения независимого ревьювера. Не смешивайте этот процесс с прежними командами ниже.
+
 ## Вход
 
 Задание, SHA изменений, критерии и доступ к тестовой среде.
@@ -16,7 +18,7 @@ description: Проверяет точную ревизию и оформляе�
 1. Получите задание от разработчика и сверьте точный SHA. В сетевом режиме начните собственный запуск командой `network start TASK --approval APPROVAL --actor TESTER --revision INPUT_SHA --request-id UUID --client CLIENT --role tester`. CLIENT принимает `codex` или `opencode`. Для локальной передачи начните `start TASK --actor TESTER --revision INPUT_SHA --request-id UUID --role tester`. При явно разрешённой самопроверке в режиме remote продолжайте уже активный запуск и обозначьте отсутствие независимого тестирования в протоколе.
 2. Выполните проверки по профилю проекта. Сохраните команды, фактический результат, статус каждого критерия и проверенный SHA.
 3. Если есть сбой, подготовьте воспроизведение и передайте работу обратно разработчику по навыку task-handoff. Команду `finish` при сбое не вызывайте.
-4. После успешной проверки сохраните YAML протокола. Для сетевого режима вызовите `network finish TASK --approval APPROVAL --actor TESTER --revision RESULT_SHA --request-id NEW_UUID --run RUN --result RESULT --checked-revision CHECKED_SHA --client CLIENT --role tester`. RESULT_SHA содержит протокол, CHECKED_SHA указывает на проверенный код. В локальном режиме используйте `finish TASK RESULT --actor TESTER --run RUN`.
+4. После успешной проверки сохраните YAML протокола. Для сетевого режима убедитесь, что коммит разрешённого протокола доступен в Gitea по RESULT_SHA, и вызовите `network finish TASK --approval APPROVAL --actor TESTER --revision RESULT_SHA --request-id NEW_UUID --run RUN --result RESULT --checked-revision CHECKED_SHA --client CLIENT --role tester`. RESULT_SHA содержит протокол, CHECKED_SHA указывает на проверенный код. В локальном режиме используйте `finish TASK RESULT --actor TESTER --run RUN`.
 
 ## Проверяемый результат
 

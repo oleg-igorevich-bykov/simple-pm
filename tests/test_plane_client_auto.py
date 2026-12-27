@@ -45,7 +45,10 @@ class FakePlane:
 
 class TransportTests(unittest.TestCase):
     def test_origin_and_missing_credentials(self):
-        with patch.dict(os.environ, {"SIMPLE_PM_PLANE_URL": "https://plane.example", "SIMPLE_PM_PLANE_TOKEN": "fake"}):
+        # Restoring the process environment with patch.dict on Windows removes
+        # empty variables, including Git's explicit empty credential.helper.
+        settings = {"SIMPLE_PM_PLANE_URL": "https://plane.example", "SIMPLE_PM_PLANE_TOKEN": "fake"}
+        with patch.object(plane_client, "os", SimpleNamespace(environ=settings, name=os.name)):
             self.assertEqual(plane_client.token_for("codex", origin="https://plane.example"), "fake")
             with self.assertRaises(ValueError):
                 plane_client.token_for("codex", origin="https://other.example")
@@ -91,7 +94,8 @@ class TransportTests(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                      "params": {"name": "plane_project_queue"}}]
         output = io.StringIO()
-        with patch.dict(os.environ, {"CC_RULES_EXECUTOR": "1"}), patch("sys.stdin", io.StringIO("\n".join(map(json.dumps, messages)))), patch("sys.stdout", output), patch.object(plane_client, "token_for", side_effect=AssertionError("Executor requested credential")):
+        executor = SimpleNamespace(environ={"CC_RULES_EXECUTOR": "1"}, name=os.name)
+        with patch.object(plane_client, "os", executor), patch("sys.stdin", io.StringIO("\n".join(map(json.dumps, messages)))), patch("sys.stdout", output), patch.object(plane_client, "token_for", side_effect=AssertionError("Executor requested credential")):
             plane_client.serve("codex", "demo", read_only=True)
         rows = [json.loads(line)["result"] for line in output.getvalue().splitlines()]
         self.assertEqual(rows[0]["tools"], [])

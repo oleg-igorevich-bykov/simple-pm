@@ -5,7 +5,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from adapters.gitea import Gitea, RunRef
+from adapters.gitea import Gitea, RunConflict, RunRef
 from adapters.http import JsonApi
 
 phase = "configuration"
@@ -40,30 +40,42 @@ def run():
                   "-c", "commit.gpgsign=false", "commit", "-m", "Synthetic fixture")
         revision = refs._git("rev-parse", "HEAD")
         phase = "push branch"
+        print(f"Fixture refs: refs/heads/{branch} refs/heads/simple-pm/runs/{branch}", flush=True)
         refs._git("push", remote, f"HEAD:refs/heads/{branch}")
         phase = "create PR"
-        pr = repo.create_pull("Simple PM synthetic integration", branch, base)
+        number = repo.create_pull_number("Simple PM synthetic integration", branch, base)
         try:
+            print(f"Fixture pull request: {number}", flush=True)
+            phase = "read PR"
+            pr = repo.pull(number)
             if pr["head"] != revision:
                 raise AssertionError("Git and Gitea head differ")
             phase = "claim and handoff"
             task = branch
-            run = refs.transition(task, "start", "1", "codex", revision)
+            other = RunRef(directory, remote)
+            initial, _ = refs.read(task)
+            if initial is not None or other.read(task)[0] != initial:
+                raise AssertionError("Expected two clients observing an empty task")
+            run = refs.transition(task, "start", "1", "codex", revision, expected_ref=initial)
             try:
-                refs.transition(task, "start", "2", "opencode", revision)
-            except ValueError:
-                pass
+                other.transition(task, "start", "2", "opencode", revision, expected_ref=initial)
+            except RunConflict:
+                if other.read(task)[1] != run:
+                    raise AssertionError("Unexpected task owner")
             else:
-                raise AssertionError("Concurrent claim not blocked")
+                raise AssertionError("Stale claim not blocked")
             refs.transition(task, "transfer", "3", "codex", revision, run=run["run"], recipient="opencode")
-            accepted = refs.transition(task, "start", "4", "opencode", revision)
-            refs.transition(task, "finish", "5", "opencode", revision, run=accepted["run"])
+            accepted = other.transition(task, "start", "4", "opencode", revision)
+            other.transition(task, "finish", "5", "opencode", revision, run=accepted["run"])
         finally:
+            previous_phase = phase
+            phase = "close and verify PR"
             try:
-                repo.close_fixture_pull(pr["number"])
+                repo.close_fixture_pull(number)
             except (OSError, ValueError, KeyError):
-                print(f"Could not close synthetic pull request {pr['number']}")
+                print(f"Could not confirm closure of synthetic pull request {number}")
                 raise
+            phase = previous_phase
     print("GITEA_FIXTURE_OK private=1 exact_sha=1 pull_closed=1 conflict=1 handoff=1")
 
 

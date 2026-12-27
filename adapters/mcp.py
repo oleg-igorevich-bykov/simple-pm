@@ -27,12 +27,20 @@ def operations():
 def serve():
     tools = operations()
     for line in sys.stdin:
+        request_id = None
         try:
             message = json.loads(line)
+            if not isinstance(message, dict):
+                raise ValueError("Expected an object")
             if "id" not in message:
                 continue
+            request_id = message["id"]
+            if message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
+                raise ValueError("Invalid request")
             method = message["method"]
             params = message.get("params", {})
+            if not isinstance(params, dict):
+                raise ValueError("Invalid parameters")
             if method == "initialize":
                 result = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
                           "serverInfo": {"name": "simple-pm-adapters", "version": "0.1.0"}}
@@ -58,8 +66,10 @@ def serve():
                                   "error": {"code": -32601, "message": "Method not found"}}), flush=True)
                 continue
             print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
-        except (ValueError, KeyError, TypeError):
-            continue
+        except (ValueError, KeyError, TypeError) as error:
+            code = -32700 if isinstance(error, json.JSONDecodeError) else -32600
+            print(json.dumps({"jsonrpc": "2.0", "id": request_id,
+                              "error": {"code": code, "message": "Invalid request"}}), flush=True)
 
 
 if __name__ == "__main__":
