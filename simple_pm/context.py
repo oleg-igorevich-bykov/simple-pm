@@ -112,6 +112,16 @@ class ContextRegistry:
             raise PermissionError("Invalid message credentials")
         return self._context(*matches[0], operation_id, task)
 
+    def observers(self, session):
+        """Match an observed client session without granting message credentials."""
+        for key, profile in self._profiles.items():
+            policy = profile.get("admission")
+            if (isinstance(policy, dict) and profile.get("session") == session["id"]
+                    and policy.get("client") == session["client"]
+                    and (session["agent_id"] is None
+                         or policy.get("agent_id", profile["agent"]) == session["agent_id"])):
+                yield key, profile, policy
+
     def resolve(self, binding):
         """Read current credentials on each retry and verify the recorded destination."""
         try:

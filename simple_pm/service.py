@@ -13,6 +13,7 @@ import sys
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
 
+from . import audit
 from .context import ContextRegistry
 from .delivery import Delivery
 from .journal import Journal
@@ -63,13 +64,43 @@ class Service:
         self.views = {task: _LocalStatus(Journal(self.root, task)) for task in self.registry.tasks()}
 
     def handle(self, message):
-        fields = {"token", "task", "operation_id", "action", "data"}
-        if not isinstance(message, dict) or message.keys() != fields:
-            raise ValueError("Invalid message fields")
+        if isinstance(message, dict) and message.get("action") == "admission":
+            from .admission_client import validate_request
+            validate_request(message)
+            return self.observe(message)
+        context = None
+        with audit.service_scope():
+            try:
+                fields = {"token", "task", "operation_id", "action", "data"}
+                if not isinstance(message, dict) or message.keys() != fields:
+                    raise ValueError("Invalid message fields")
+                context = self.registry.authenticate(message["token"], message["operation_id"], message["task"])
+                return self._command(message, context)
+            except Exception as error:
+                try:
+                    audit.internal(self.root, message, error, context)
+                except Exception:
+                    pass  # Audit failure cannot replace the command's own error.
+                raise
+
+    def observe(self, request):
+        """The hook observes intentions. Its result never authorizes a mutation."""
+        from .admission import evaluate
+        from .admission_client import decision
+        try:
+            reason, assignment = evaluate(self, request)
+        except Exception:
+            reason, assignment = "internal_error", {}
+        try:
+            reason = audit.record(self.root, request, reason, assignment) or "internal_error"
+        except Exception:
+            reason = "internal_error"
+        return decision(request["request_id"], reason)
+
+    def _command(self, message, context):
         action, data = message["action"], message["data"]
         if not isinstance(action, str) or not isinstance(data, dict):
             raise ValueError("Invalid command")
-        context = self.registry.authenticate(message["token"], message["operation_id"], message["task"])
         context.authorize(action, context.actor, context.task)
         if data.keys() & {"actor", "role", "roles", "context", "profile", "token", "settings",
                          "action", "session", "user", "operation_id", "task", "binding"}:
@@ -236,6 +267,8 @@ def main():
     parser.add_argument("--remote")
     parser.add_argument("--interval", type=int, default=30)
     parser.add_argument("--worker-only", action="store_true")
+    parser.add_argument("--admission", action="store_true",
+                        help="Observe local Agent Rules events over a private user channel")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 4294967:
         parser.error("Expected a positive finite timeout up to 4294967 seconds")
@@ -258,6 +291,8 @@ def main():
         parser.exit(3, "Timed out waiting for Simple PM to exit. Shutdown is still requested.\n")
     if args.interval < 1:
         parser.error("Expected a positive interval")
+    if args.worker_only and args.admission:
+        parser.error("Admission requires a serving process")
     try:
         # Consume bootstrap credentials before starting Git or any worker.
         registry = ContextRegistry(json.loads(os.environ.pop("SIMPLE_PM_PROFILES_JSON")))
@@ -287,16 +322,18 @@ def main():
         if args.worker_only:
             service.deliver(stop, args.interval)
             return
-        worker = Thread(target=service.deliver, args=(stop, args.interval))
-        worker.start()
-        try:
+        with ExitStack() as resources:
+            if args.admission:
+                from .admission_ipc import observe_channel
+                resources.enter_context(observe_channel(service))
+            worker = Thread(target=service.deliver, args=(stop, args.interval))
+            worker.start()
+            resources.callback(worker.join)
+            resources.callback(stop.set)
             if os.name == "nt":
                 service.serve_until_stopped(stop)
             else:
                 service.serve(sys.stdin, sys.stdout)
-        finally:
-            stop.set()
-            worker.join()
     finally:
         if os.name == "nt":
             stop.close()

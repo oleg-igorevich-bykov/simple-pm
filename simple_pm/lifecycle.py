@@ -148,6 +148,16 @@ class Lifecycle:
                     self.blocked.pop(data["point"])
 
     def apply(self, action, actor, **data):
+        from . import audit
+        try:
+            return self._apply(action, actor, **data)
+        except Exception as error:
+            if not audit.in_service():
+                audit.internal(self.journal.root, {"action": action}, error, self.context,
+                               local_task=self.journal.task_id, local_actor=actor)
+            raise
+
+    def _apply(self, action, actor, **data):
         self.binding = None
         if self.context is not None:
             self.context.authorize(action, actor, self.journal.task_id)

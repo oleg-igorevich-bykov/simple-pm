@@ -12,6 +12,9 @@ dependencies = ["PyYAML>=6,<7"]
 simple-pm = "simple_pm.__main__:main"
 simple-pm-plane = "simple_pm.plane_client:main"
 
+[project.gui-scripts]
+simple-pm-admission = "simple_pm.admission_client:main"
+
 [tool.setuptools]
 license-files = ["THIRD_PARTY_NOTICES.md"]
 
