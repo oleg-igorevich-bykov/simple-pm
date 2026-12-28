@@ -1,6 +1,6 @@
 # Simple PM
 
-[Локальная служба Simple PM](docs/service.md) · [Результаты пилота ENV-01](docs/handoffs/ENV-01-results.md)
+[Локальная служба Simple PM](docs/service.md) · [Наблюдение за действиями агентов](docs/admission.md) · [Результаты пилота ENV-01](docs/handoffs/ENV-01-results.md)
 
 Для **пилота нового процесса** доступны [безопасный вход и доставка](docs/pilot.md), [план, ревью и QA](docs/pilot-lifecycle.md), [контракты](docs/lifecycle-contract.md) и [статус испытаний](docs/readiness.md). Используйте выделенный клон и новые ID. Прежние задания завершайте по исходному процессу. Не запускайте автоматическую очистку в копии с неразобранными изменениями.
 
